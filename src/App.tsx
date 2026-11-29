@@ -3,6 +3,8 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronsLeft,
+  ChevronsRight,
   ClipboardList,
   Database,
   Download,
@@ -241,6 +243,40 @@ export function App(): React.ReactElement {
 
   const isSemanticActive =
     semanticPrompt.trim().length > 0 && activeSemanticShards.length > 0;
+
+  const { scopedSemanticShards, unloadedSelectedShards } = useMemo(() => {
+    const hasBankSelection =
+      filters.disciplines.length > 0 ||
+      filters.topicCodes.length > 0 ||
+      filters.ascpPaths.length > 0;
+    if (!manifest || !hasBankSelection) {
+      return {
+        scopedSemanticShards: activeSemanticShards,
+        unloadedSelectedShards: [] as string[],
+      };
+    }
+    const allowedDiscs = new Set(filters.disciplines);
+    const allowedTopics = new Set(filters.topicCodes);
+    const selectedBankShardIds = manifest.shards
+      .filter(
+        (s) =>
+          allowedDiscs.has(s.disciplineCode) ||
+          allowedTopics.has(s.topicCode) ||
+          filters.ascpPaths.some(
+            (p) =>
+              p === s.disciplineName ||
+              p === `${s.disciplineName} > ${s.topicName}` ||
+              p.startsWith(`${s.disciplineName} > ${s.topicName} > `),
+          ),
+      )
+      .map((s) => s.shardId);
+    const selectedSet = new Set(selectedBankShardIds);
+    const activeSet = new Set(activeSemanticShards);
+    return {
+      scopedSemanticShards: activeSemanticShards.filter((id) => selectedSet.has(id)),
+      unloadedSelectedShards: selectedBankShardIds.filter((id) => !activeSet.has(id)),
+    };
+  }, [manifest, activeSemanticShards, filters.disciplines, filters.topicCodes, filters.ascpPaths]);
 
   const hasSelectedTopics =
     filters.disciplines.length > 0 ||
@@ -531,11 +567,20 @@ export function App(): React.ReactElement {
 
   useEffect(() => {
     if (!manifest || !isSemanticActive) return;
+    if (scopedSemanticShards.length === 0) {
+      semanticSeqRef.current += 1;
+      setSemanticResults([]);
+      setSemanticRawTotal(0);
+      setSemanticMeta(null);
+      setSemanticLoading(false);
+      setSemanticError(null);
+      return;
+    }
     const seq = ++semanticSeqRef.current;
     setSemanticLoading(true);
     setSemanticError(null);
 
-    runHybridSemanticSearch(manifest, semanticPrompt, activeSemanticShards, effectiveFilters)
+    runHybridSemanticSearch(manifest, semanticPrompt, scopedSemanticShards, effectiveFilters)
       .then((out) => {
         if (seq !== semanticSeqRef.current) return;
         setSemanticResults(out.items);
@@ -558,7 +603,7 @@ export function App(): React.ReactElement {
         setSemanticLoading(false);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, semanticPrompt, activeSemanticShards, semanticFilterKey]);
+  }, [manifest, semanticPrompt, scopedSemanticShards, semanticFilterKey]);
 
   const ensureTopicFacets = useCallback((codes: string[]) => {
     setRequestedTopicCodes((prev) => {
@@ -784,7 +829,7 @@ export function App(): React.ReactElement {
   const loadedQuestionCount = useMemo(() => {
     if (!manifest || showTopicSelectionPrompt) return 0;
     if (isSemanticActive) {
-      const activeSet = new Set(activeSemanticShards);
+      const activeSet = new Set(scopedSemanticShards);
       return manifest.shards
         .filter((s) => activeSet.has(s.shardId))
         .reduce((sum, s) => sum + s.questionCount, 0);
@@ -793,7 +838,7 @@ export function App(): React.ReactElement {
       (sum, s) => sum + s.questionCount,
       0,
     );
-  }, [manifest, showTopicSelectionPrompt, isSemanticActive, activeSemanticShards, filters]);
+  }, [manifest, showTopicSelectionPrompt, isSemanticActive, scopedSemanticShards, filters]);
   const displayedItems = useMemo(() => {
     if (isSemanticActive) {
       return semanticResults.slice(0, semanticVisibleCount).map((item) => ({
@@ -1121,13 +1166,14 @@ export function App(): React.ReactElement {
               }
               tabIndex={sidebarCollapsed ? 0 : -1}
               aria-hidden={!sidebarCollapsed}
-              className={`absolute top-0 left-0 z-10 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition-all duration-300 ease-in-out hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer ${
+              className={`absolute top-0 left-0 z-10 flex h-12 w-12 items-center justify-center gap-0.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition-all duration-300 ease-in-out hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer ${
                 sidebarCollapsed
                   ? 'scale-100 opacity-100 pointer-events-auto'
                   : 'scale-95 opacity-0 pointer-events-none'
               }`}
             >
-              <Database className="h-6 w-6" strokeWidth={1.75} aria-hidden="true" />
+              <Database className="h-5 w-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <ChevronsRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             </button>
 
             <div
@@ -1160,14 +1206,21 @@ export function App(): React.ReactElement {
                     ascpPathFacets={ascpPathFacets}
                     availableBloomLevels={availableBloomLevels}
                     markCounts={markCounts}
+                    loadedCount={loadedQuestionCount}
                     facetsLoading={facetsLoading}
                     onEnsureTopicFacets={ensureTopicFacets}
                     activeSemanticShards={activeSemanticShards}
+                    unloadedSemanticShards={unloadedSelectedShards}
                     semanticPrompt={semanticPrompt}
                     semanticLoading={semanticLoading}
                     onUpdateFilters={updateFilters}
                     onResetFilters={resetFilters}
                     onOpenSemanticModal={() => openSemanticModal()}
+                    onIncludeUnloadedSemanticShards={() =>
+                      openSemanticModal(
+                        Array.from(new Set([...activeSemanticShards, ...unloadedSelectedShards])),
+                      )
+                    }
                     onSubmitSemanticPrompt={(prompt) => {
                       setSemanticPrompt(prompt);
                       updateFilters({ page: 1 });
@@ -1229,9 +1282,11 @@ export function App(): React.ReactElement {
                       ascpPathFacets={ascpPathFacets}
                       availableBloomLevels={availableBloomLevels}
                       markCounts={markCounts}
+                      loadedCount={loadedQuestionCount}
                       facetsLoading={facetsLoading}
                       onEnsureTopicFacets={ensureTopicFacets}
                       activeSemanticShards={activeSemanticShards}
+                      unloadedSemanticShards={unloadedSelectedShards}
                       semanticPrompt={semanticPrompt}
                       semanticLoading={semanticLoading}
                       onUpdateFilters={updateFilters}
@@ -1239,6 +1294,12 @@ export function App(): React.ReactElement {
                       onOpenSemanticModal={() => {
                         setMobileFiltersOpen(false);
                         openSemanticModal();
+                      }}
+                      onIncludeUnloadedSemanticShards={() => {
+                        setMobileFiltersOpen(false);
+                        openSemanticModal(
+                          Array.from(new Set([...activeSemanticShards, ...unloadedSelectedShards])),
+                        );
                       }}
                       onSubmitSemanticPrompt={(prompt) => {
                         setSemanticPrompt(prompt);
@@ -1267,7 +1328,11 @@ export function App(): React.ReactElement {
                     <span>
                       Hybrid RRF ranking for{' '}
                       <strong className="font-semibold">&ldquo;{semanticPrompt}&rdquo;</strong> across{' '}
-                      <span className="font-mono">{activeSemanticShards.join(', ')}</span>
+                      <span className="font-mono">
+                        {scopedSemanticShards.length > 0
+                          ? scopedSemanticShards.join(', ')
+                          : 'no downloaded packs in current Question Bank selection'}
+                      </span>
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1276,7 +1341,7 @@ export function App(): React.ReactElement {
                       size="sm"
                       onClick={() => openSemanticModal()}
                     >
-                      Add / Manage Shards
+                      Add / Manage Topic Packs
                     </Button>
                     <Button
                       variant="ghost"
@@ -1369,7 +1434,7 @@ export function App(): React.ReactElement {
             ) : isBusy && displayedItems.length === 0 ? (
               <OverflowBlurScrollArea
                 className="min-h-0 flex-1"
-                scrollClassName="pr-1"
+                scrollClassName="px-1 pt-1"
                 contentClassName="space-y-4"
               >
                 {Array.from({ length: 4 }).map((_, i) => (
@@ -1396,7 +1461,7 @@ export function App(): React.ReactElement {
                 className={`min-h-0 flex-1 transition-opacity duration-200 ${
                   isBusy ? 'opacity-55 pointer-events-none' : 'opacity-100'
                 }`}
-                scrollClassName="pr-1"
+                scrollClassName="px-1 pt-1"
                 fadeClassName="h-16"
               >
                 <div
@@ -1538,13 +1603,14 @@ export function App(): React.ReactElement {
               title="Expand Quiz Builder"
               tabIndex={quizSidebarCollapsed ? 0 : -1}
               aria-hidden={!quizSidebarCollapsed}
-              className={`absolute top-0 right-0 z-10 flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition-all duration-300 ease-in-out hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer ${
+              className={`absolute top-0 right-0 z-10 flex h-12 w-12 items-center justify-center gap-0.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-2xs transition-all duration-300 ease-in-out hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer ${
                 quizSidebarCollapsed
                   ? 'scale-100 opacity-100 pointer-events-auto'
                   : 'scale-95 opacity-0 pointer-events-none'
               }`}
             >
-              <ClipboardList className="h-6 w-6" strokeWidth={1.75} aria-hidden="true" />
+              <ChevronsLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <ClipboardList className="h-5 w-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             </button>
 
             <div
@@ -1644,10 +1710,38 @@ export function App(): React.ReactElement {
                 setSemanticPrompt('');
                 setSemanticResults([]);
                 setSemanticMeta(null);
-              } else if (promptHint) {
-                setActiveView('explore');
-                setSemanticPrompt(promptHint);
-                updateFilters({ page: 1 });
+              } else {
+                const selectedSet = new Set(shardIds);
+                const byDisc = new Map<string, typeof manifest.shards>();
+                for (const s of manifest.shards) {
+                  const arr = byDisc.get(s.disciplineCode) ?? [];
+                  arr.push(s);
+                  byDisc.set(s.disciplineCode, arr);
+                }
+                const nextDisciplines: string[] = [];
+                const nextTopicCodes: string[] = [];
+                for (const [discCode, shards] of byDisc.entries()) {
+                  const matching = shards.filter((s) => selectedSet.has(s.shardId));
+                  if (matching.length === shards.length && shards.length > 0) {
+                    nextDisciplines.push(discCode);
+                  } else {
+                    for (const m of matching) {
+                      nextTopicCodes.push(m.topicCode);
+                    }
+                  }
+                }
+                updateFilters({
+                  disciplines: nextDisciplines,
+                  topicCodes: nextTopicCodes,
+                  ascpPaths: [],
+                  subtopics: [],
+                  leafTopics: [],
+                  page: 1,
+                });
+                if (promptHint) {
+                  setActiveView('explore');
+                  setSemanticPrompt(promptHint);
+                }
               }
             }}
           />

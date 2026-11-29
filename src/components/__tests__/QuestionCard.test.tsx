@@ -227,7 +227,7 @@ describe('QuestionCard', () => {
 
     const focusedCard = container.querySelector('[data-focused="true"]');
     expect(focusedCard).not.toBeNull();
-    expect(focusedCard?.className).toContain('ring-2');
+    expect(focusedCard?.className).toContain('ring-[3px]');
     expect(focusedCard?.className).toContain('shadow-md');
 
     rerender(<QuestionCard question={SAMPLE_QUESTION} globalReveal={false} isFocused={false} />);

@@ -442,7 +442,7 @@ export function QuestionCard({
       data-focused={isFocused === undefined ? undefined : String(isFocused)}
       className={cn(
         'p-5 transition-[opacity,box-shadow,border-color] duration-200',
-        isFocused === true && 'border-indigo-300 dark:border-indigo-500/70 opacity-100 shadow-md ring-2 ring-indigo-500/15',
+        isFocused === true && 'border-indigo-400 dark:border-indigo-400/80 opacity-100 shadow-md ring-[3px] ring-indigo-500/25 dark:ring-indigo-400/25',
         isFocused === false && 'opacity-65 hover:border-[var(--cream-border)] hover:opacity-100 focus-within:opacity-100',
         isFocused === undefined && 'hover:border-[var(--cream-border)]',
       )}

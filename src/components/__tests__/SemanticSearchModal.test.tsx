@@ -128,11 +128,11 @@ describe('SemanticSearchModal', () => {
       />,
     );
 
-    const downloadBtn = screen.getByRole('button', { name: /Agree & Download Shards/i });
+    const downloadBtn = screen.getByRole('button', { name: /Agree & Download Topic Packs/i });
     expect(downloadBtn).toBeDisabled();
 
     // Stage 1 pre-consent recommender highlights CH_01 for HbA1c
-    const recInput = screen.getByLabelText(/Smart Shard Recommender/i);
+    const recInput = screen.getByLabelText(/Smart Topic Pack Recommender/i);
     await user.type(recInput, 'hemolytic anemia HbA1c');
     const selectRecBtn = await screen.findByRole('button', { name: /Select Recommended/i });
     await user.click(selectRecBtn);
@@ -141,7 +141,7 @@ describe('SemanticSearchModal', () => {
     const selectAllButtons = screen.getAllByRole('button', { name: /Select All/i });
     await user.click(selectAllButtons[0]);
 
-    expect(screen.getByText(/Select 1 or More ASCP Topic Shards \(2 selected\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Select 1 or More ASCP Topic Packs \(2 selected\)/i)).toBeInTheDocument();
     // Still disabled without explicit consent checkbox
     expect(downloadBtn).toBeDisabled();
 

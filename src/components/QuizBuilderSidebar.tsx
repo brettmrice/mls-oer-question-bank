@@ -39,7 +39,28 @@ export function QuizBuilderSidebar({
   return (
     <>
       {/* Top Section: Fixed Quiz Builder Title */}
-      <Card className="relative shrink-0 p-4 flex items-center justify-center gap-2.5">
+      <Card
+        onClick={onCollapse}
+        role={onCollapse ? 'button' : undefined}
+        tabIndex={onCollapse ? 0 : undefined}
+        onKeyDown={
+          onCollapse
+            ? (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onCollapse();
+                }
+              }
+            : undefined
+        }
+        aria-label={onCollapse ? 'Collapse Quiz Builder sidebar' : undefined}
+        title={onCollapse ? 'Collapse Quiz Builder' : undefined}
+        className={`relative shrink-0 p-4 flex items-center justify-center gap-2.5${
+          onCollapse
+            ? ' group cursor-pointer transition-colors hover:bg-[var(--bg-secondary)]'
+            : ''
+        }`}
+      >
         <ClipboardList
           className="h-6 w-6 shrink-0 text-[var(--text-secondary)]"
           strokeWidth={1.75}
@@ -49,15 +70,12 @@ export function QuizBuilderSidebar({
           Quiz Builder
         </h2>
         {onCollapse && (
-          <button
-            type="button"
-            onClick={onCollapse}
-            aria-label="Collapse Quiz Builder sidebar"
-            title="Collapse Quiz Builder"
-            className="absolute right-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+          <span
+            aria-hidden="true"
+            className="absolute right-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors group-hover:text-[var(--text-primary)]"
           >
             <ChevronsRight className="h-4 w-4" aria-hidden="true" />
-          </button>
+          </span>
         )}
       </Card>
 

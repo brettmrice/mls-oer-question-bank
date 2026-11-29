@@ -150,10 +150,49 @@ describe('FilterSidebar Marks section', () => {
       />,
     );
 
-    const goodChip = screen.getByRole('button', { name: /Good/i });
-    expect(goodChip).toHaveTextContent('(2)');
-    expect(screen.queryByRole('button', { name: /Hidden/i })).not.toBeInTheDocument();
-    await user.click(goodChip);
+    const goodCheckbox = screen.getByRole('checkbox', { name: /Good/i });
+    expect(goodCheckbox.closest('label')).toHaveTextContent('(2)');
+    expect(screen.queryByRole('checkbox', { name: /Hidden/i })).not.toBeInTheDocument();
+    await user.click(goodCheckbox);
     expect(onUpdateFilters).toHaveBeenCalledWith({ marks: ['good'], page: 1 });
+  });
+});
+
+describe('FilterSidebar Difficulty selects', () => {
+  it('shows cream accent on difficulty select chevrons only when >0 questions are loaded', () => {
+    const baseProps = {
+      manifest: minimalManifest,
+      filters: DEFAULT_FILTERS,
+      ascpPathFacets: [],
+      facetsLoading: false,
+      onEnsureTopicFacets: vi.fn(),
+      activeSemanticShards: [],
+      semanticPrompt: '',
+      semanticLoading: false,
+      onUpdateFilters: vi.fn(),
+      onResetFilters: vi.fn(),
+      onOpenSemanticModal: vi.fn(),
+      onSubmitSemanticPrompt: vi.fn(),
+      onClearSemanticPrompt: vi.fn(),
+    };
+
+    const { rerender } = render(<FilterSidebar {...baseProps} loadedCount={0} />);
+
+    const minSelect = screen.getByLabelText('Minimum difficulty');
+    const maxSelect = screen.getByLabelText('Maximum difficulty');
+    const minChevron = minSelect.nextElementSibling as HTMLElement;
+    const maxChevron = maxSelect.nextElementSibling as HTMLElement;
+
+    expect(minChevron.className).not.toContain('bg-[#EFE1CE]');
+    expect(maxChevron.className).not.toContain('bg-[#EFE1CE]');
+    expect(minSelect.className).not.toContain('hover:bg-[var(--cream-surface-soft)]');
+    expect(maxSelect.className).not.toContain('hover:bg-[var(--cream-surface-soft)]');
+
+    rerender(<FilterSidebar {...baseProps} loadedCount={10} />);
+
+    expect(minChevron.className).toContain('bg-[#EFE1CE]');
+    expect(maxChevron.className).toContain('bg-[#EFE1CE]');
+    expect(minSelect.className).toContain('hover:bg-[var(--cream-surface-soft)]');
+    expect(maxSelect.className).toContain('hover:bg-[var(--cream-surface-soft)]');
   });
 });

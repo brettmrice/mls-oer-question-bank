@@ -213,11 +213,11 @@ export function SemanticSearchModal({
           <div>
             <h2 className="flex items-center gap-2 text-lg font-bold text-[var(--text-primary)]">
               <Sparkles className="h-5 w-5 text-indigo-600" />
-              Semantic Prompt Search — Select &amp; Download Shards
+              Semantic Prompt Search — Select &amp; Download Topic Packs
             </h2>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">
               To keep this $0 OER fast at 1M+ scale, AI search runs locally in your browser
-              and only downloads the topic shards you explicitly approve.
+              and only downloads the topic packs you explicitly approve.
             </p>
           </div>
           <Button
@@ -240,7 +240,7 @@ export function SemanticSearchModal({
                 htmlFor="stage1-recommender"
                 className="text-xs font-semibold uppercase tracking-wider text-indigo-900"
               >
-                Smart Shard Recommender (Zero-Download Preview)
+                Smart Topic Pack Recommender (Zero-Download Preview)
               </label>
               {recommendations.length > 0 && (
                 <Button variant="outline" size="sm" onClick={selectRecommended}>
@@ -350,7 +350,7 @@ export function SemanticSearchModal({
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                Select 1 or More ASCP Topic Shards ({selectedIds.length} selected)
+                Select 1 or More ASCP Topic Packs ({selectedIds.length} selected)
               </h3>
               {hasAnyCachedData && (
                 <Button
@@ -361,7 +361,7 @@ export function SemanticSearchModal({
                   className="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  Clear Cached Shards
+                  Clear Cached Topic Packs
                 </Button>
               )}
             </div>
@@ -474,7 +474,7 @@ export function SemanticSearchModal({
                             {liveProg && liveProg.status === 'downloading' && (
                               <div className="pl-6 space-y-1">
                                 <div className="flex justify-between text-[10px] font-mono text-[var(--text-secondary)]">
-                                  <span>Downloading vector shard...</span>
+                                  <span>Downloading topic pack...</span>
                                   <span>
                                     {formatBytes(liveProg.loaded)} /{' '}
                                     {formatBytes(liveProg.total)} ({liveProg.percent}%)
@@ -540,7 +540,7 @@ export function SemanticSearchModal({
                   ~{formatBytes(totalDownloadBytes)}
                 </strong>{' '}
                 (
-                {selectedIds.length} shard{selectedIds.length === 1 ? '' : 's'} totaling{' '}
+                {selectedIds.length} topic pack{selectedIds.length === 1 ? '' : 's'} totaling{' '}
                 {formatBytes(shardBytesToDownload)}
                 {needsModelDownload ? ' + ~33 MB embedding model' : ''}) into my
                 browser&apos;s local cache for offline-capable semantic search.
@@ -551,9 +551,9 @@ export function SemanticSearchModal({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-[var(--text-secondary)]">
               {selectedIds.length === 0
-                ? 'Select at least 1 topic shard to enable semantic search.'
+                ? 'Select at least 1 topic pack to enable semantic search.'
                 : totalDownloadBytes === 0
-                  ? `${selectedIds.length} selected shard(s) and model are already cached locally (0 B download).`
+                  ? `${selectedIds.length} selected topic pack(s) and model are already cached locally (0 B download).`
                   : `New download required: ~${formatBytes(totalDownloadBytes)}`}
             </span>
 
@@ -579,8 +579,8 @@ export function SemanticSearchModal({
                   >
                     <Download className="h-4 w-4" />
                     {totalDownloadBytes === 0
-                      ? 'Activate Cached Shards'
-                      : 'Agree & Download Shards'}
+                      ? 'Activate Cached Topic Packs'
+                      : 'Agree & Download Topic Packs'}
                   </Button>
                 </>
               )}

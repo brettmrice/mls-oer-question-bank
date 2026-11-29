@@ -34,14 +34,17 @@ export interface FilterSidebarProps {
   ascpPathFacets: AscpPathFacet[];
   availableBloomLevels?: string[] | null;
   markCounts?: MarkCounts;
+  loadedCount?: number;
   facetsLoading: boolean;
   onEnsureTopicFacets: (topicCodes: string[]) => void;
   activeSemanticShards: string[];
+  unloadedSemanticShards?: string[];
   semanticPrompt: string;
   semanticLoading: boolean;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onResetFilters: () => void;
   onOpenSemanticModal: () => void;
+  onIncludeUnloadedSemanticShards?: () => void;
   onSubmitSemanticPrompt: (prompt: string) => void;
   onClearSemanticPrompt: () => void;
 }
@@ -228,22 +231,36 @@ export function TopicsFilterSummaryCard({
 
   return (
     <Card
+      onClick={onCollapse}
+      role={onCollapse ? 'button' : undefined}
+      tabIndex={onCollapse ? 0 : undefined}
+      onKeyDown={
+        onCollapse
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onCollapse();
+              }
+            }
+          : undefined
+      }
+      aria-label={onCollapse ? 'Collapse filters sidebar' : undefined}
+      title={onCollapse ? 'Collapse filters' : undefined}
       className={cn(
         'relative shrink-0 p-4 flex items-center justify-center',
-        onCollapse ? 'gap-2.5' : 'gap-4',
+        onCollapse
+          ? 'group gap-2.5 cursor-pointer transition-colors hover:bg-[var(--bg-secondary)]'
+          : 'gap-4',
         className,
       )}
     >
       {onCollapse && (
-        <button
-          type="button"
-          onClick={onCollapse}
-          aria-label="Collapse filters sidebar"
-          title="Collapse filters"
-          className="absolute left-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+        <span
+          aria-hidden="true"
+          className="absolute left-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors group-hover:text-[var(--text-primary)]"
         >
           <ChevronsLeft className="h-4 w-4" aria-hidden="true" />
-        </button>
+        </span>
       )}
       <div
         className="shrink-0 flex items-center gap-2 text-[var(--text-secondary)]"
@@ -296,14 +313,17 @@ export function FilterSidebar({
   ascpPathFacets,
   availableBloomLevels,
   markCounts,
+  loadedCount = 0,
   facetsLoading,
   onEnsureTopicFacets,
   activeSemanticShards,
+  unloadedSemanticShards = [],
   semanticPrompt,
   semanticLoading,
   onUpdateFilters,
   onResetFilters,
   onOpenSemanticModal,
+  onIncludeUnloadedSemanticShards,
   onSubmitSemanticPrompt,
   onClearSemanticPrompt,
 }: FilterSidebarProps): React.ReactElement {
@@ -1037,61 +1057,74 @@ export function FilterSidebar({
         }
       >
         <div className="flex items-center gap-2">
-          <div className="relative flex-1">
-            <select
-              aria-label="Minimum difficulty"
-              value={filters.difficultyMin}
-              onChange={(e) => {
-                const nextMin = Number(e.target.value);
-                onUpdateFilters({
-                  difficultyMin: nextMin,
-                  difficultyMax: Math.max(nextMin, filters.difficultyMax),
-                  page: 1,
-                });
-              }}
-              className="h-8 w-full appearance-none rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] pl-2.5 pr-8 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)] cursor-pointer"
-            >
-              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-                <option key={n} value={n}>
-                  Min {n}
-                </option>
-              ))}
-            </select>
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-[1px] right-[1px] flex w-6 items-center justify-center rounded-r-[7px] border-l border-[var(--border-color)] bg-[#EFE1CE] text-[#363945] dark:bg-[#363945] dark:text-[#EFE1CE]"
-            >
-              <ChevronDown className="h-3.5 w-3.5" />
-            </span>
-          </div>
-          <span className="text-xs text-[var(--text-secondary)]">to</span>
-          <div className="relative flex-1">
-            <select
-              aria-label="Maximum difficulty"
-              value={filters.difficultyMax}
-              onChange={(e) => {
-                const nextMax = Number(e.target.value);
-                onUpdateFilters({
-                  difficultyMax: nextMax,
-                  difficultyMin: Math.min(filters.difficultyMin, nextMax),
-                  page: 1,
-                });
-              }}
-              className="h-8 w-full appearance-none rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] pl-2.5 pr-8 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)] cursor-pointer"
-            >
-              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-                <option key={n} value={n}>
-                  Max {n}
-                </option>
-              ))}
-            </select>
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-[1px] right-[1px] flex w-6 items-center justify-center rounded-r-[7px] border-l border-[var(--border-color)] bg-[#EFE1CE] text-[#363945] dark:bg-[#363945] dark:text-[#EFE1CE]"
-            >
-              <ChevronDown className="h-3.5 w-3.5" />
-            </span>
-          </div>
+          {(() => {
+            const hasLoadedQuestions = loadedCount > 0;
+            const selectClassName = cn(
+              'h-8 w-full appearance-none rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] pl-2.5 pr-8 text-xs font-medium text-[var(--text-primary)] transition cursor-pointer',
+              hasLoadedQuestions
+                ? 'hover:bg-[var(--cream-surface-soft)]'
+                : 'hover:bg-[var(--bg-surface)]',
+            );
+            const chevronClassName = cn(
+              'pointer-events-none absolute inset-y-[1px] right-[1px] flex w-6 items-center justify-center rounded-r-[7px] border-l border-[var(--border-color)] transition-colors',
+              hasLoadedQuestions
+                ? 'bg-[#EFE1CE] text-[#363945] dark:bg-[#363945] dark:text-[#EFE1CE]'
+                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]',
+            );
+            return (
+              <>
+                <div className="relative flex-1">
+                  <select
+                    aria-label="Minimum difficulty"
+                    value={filters.difficultyMin}
+                    onChange={(e) => {
+                      const nextMin = Number(e.target.value);
+                      onUpdateFilters({
+                        difficultyMin: nextMin,
+                        difficultyMax: Math.max(nextMin, filters.difficultyMax),
+                        page: 1,
+                      });
+                    }}
+                    className={selectClassName}
+                  >
+                    {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                      <option key={n} value={n}>
+                        Min {n}
+                      </option>
+                    ))}
+                  </select>
+                  <span aria-hidden="true" className={chevronClassName}>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+                <span className="text-xs text-[var(--text-secondary)]">to</span>
+                <div className="relative flex-1">
+                  <select
+                    aria-label="Maximum difficulty"
+                    value={filters.difficultyMax}
+                    onChange={(e) => {
+                      const nextMax = Number(e.target.value);
+                      onUpdateFilters({
+                        difficultyMax: nextMax,
+                        difficultyMin: Math.min(filters.difficultyMin, nextMax),
+                        page: 1,
+                      });
+                    }}
+                    className={selectClassName}
+                  >
+                    {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                      <option key={n} value={n}>
+                        Max {n}
+                      </option>
+                    ))}
+                  </select>
+                  <span aria-hidden="true" className={chevronClassName}>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </CollapsibleFilterCard>
 
@@ -1133,18 +1166,23 @@ export function FilterSidebar({
         collapsed={collapsedSections.marks}
         onToggle={() => toggleSection('marks')}
         headerAction={
-          filters.marks.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => onUpdateFilters({ marks: [], page: 1 })}
-              className="text-[11px] font-medium text-indigo-700 hover:underline dark:text-indigo-400 cursor-pointer"
-            >
-              Clear
-            </button>
-          ) : undefined
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() =>
+              onUpdateFilters({
+                marks: DEFAULT_FILTERS.marks,
+                page: 1,
+              })
+            }
+            className="h-6 px-2 text-xs shrink-0"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset
+          </Button>
         }
       >
-        <div className="flex flex-wrap gap-1.5">
+        <div className="grid grid-cols-2 gap-1.5">
           {(
             [
               { id: 'good', label: 'Good', count: markCounts?.good },
@@ -1154,44 +1192,29 @@ export function FilterSidebar({
             ] as Array<{ id: MarkFilterTag; label: string; count?: number }>
           ).map((chip) => {
             const active = filters.marks.includes(chip.id);
-            const activeClass =
-              chip.id === 'good'
-                ? 'border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-500'
-                : chip.id === 'bad'
-                  ? 'border-rose-600 bg-rose-600 text-white dark:border-rose-500 dark:bg-rose-500'
-                  : chip.id === 'notes'
-                    ? 'border-amber-600 bg-amber-600 text-white dark:border-amber-500 dark:bg-amber-500'
-                    : 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500';
             return (
-              <button
+              <label
                 key={chip.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => {
-                  const nextMarks = filters.marks.includes(chip.id)
-                    ? filters.marks.filter((m) => m !== chip.id)
-                    : [...filters.marks, chip.id];
-                  onUpdateFilters({ marks: nextMarks, page: 1 });
-                }}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors',
-                  active
-                    ? activeClass
-                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--cream-surface-soft)]',
-                )}
+                className="flex items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)] cursor-pointer"
               >
-                <span>{chip.label}</span>
-                {chip.count !== undefined && chip.count > 0 && (
-                  <span
-                    className={cn(
-                      'font-mono text-[10px] tabular-nums',
-                      active ? 'text-white/90' : 'text-[var(--text-secondary)]',
-                    )}
-                  >
-                    ({chip.count})
-                  </span>
-                )}
-              </button>
+                <TreeCheckbox
+                  checked={active}
+                  onChange={() => {
+                    const nextMarks = filters.marks.includes(chip.id)
+                      ? filters.marks.filter((m) => m !== chip.id)
+                      : [...filters.marks, chip.id];
+                    onUpdateFilters({ marks: nextMarks, page: 1 });
+                  }}
+                />
+                <span className="min-w-0 flex-1 text-center">
+                  {chip.label}
+                  {chip.count !== undefined && chip.count > 0 && (
+                    <span className="ml-1 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
+                      ({chip.count})
+                    </span>
+                  )}
+                </span>
+              </label>
             );
           })}
         </div>
@@ -1242,7 +1265,7 @@ export function FilterSidebar({
             </span>
             {activeSemanticShards.length > 0 ? (
               <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800 text-[10px]">
-                {activeSemanticShards.length} shard{activeSemanticShards.length === 1 ? '' : 's'}
+                {activeSemanticShards.length} Pack{activeSemanticShards.length === 1 ? '' : 's'}
               </Badge>
             ) : (
               <Lock className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
@@ -1253,7 +1276,7 @@ export function FilterSidebar({
             <>
               <p className="mt-1 text-[11px] leading-relaxed text-indigo-900/80 dark:text-indigo-200/80">
                 Requires explicit consent to download the AI embedding model (~33 MB) and
-                chosen topic vector shard(s).
+                chosen topic pack(s).
               </p>
               <Button
                 variant="outline"
@@ -1261,7 +1284,7 @@ export function FilterSidebar({
                 onClick={onOpenSemanticModal}
                 className="mt-2 w-full border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/50"
               >
-                Select Shards &amp; Unlock
+                Select Topic Packs &amp; Unlock
               </Button>
             </>
           ) : (
@@ -1274,16 +1297,22 @@ export function FilterSidebar({
                 }
               }}
             >
-              <div className="flex flex-wrap gap-1">
-                {activeSemanticShards.map((sid) => (
-                  <span
-                    key={sid}
-                    className="rounded bg-[var(--bg-surface)] border border-emerald-200 dark:border-emerald-800 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800 dark:text-emerald-300"
-                  >
-                    {sid}
+              {unloadedSemanticShards.length > 0 && (
+                <div className="rounded border border-amber-200 bg-amber-50/80 px-2 py-1.5 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 flex items-center justify-between gap-2">
+                  <span>
+                    {unloadedSemanticShards.length} selected topic{unloadedSemanticShards.length === 1 ? '' : 's'} not downloaded yet.
                   </span>
-                ))}
-              </div>
+                  {onIncludeUnloadedSemanticShards && (
+                    <button
+                      type="button"
+                      onClick={onIncludeUnloadedSemanticShards}
+                      className="shrink-0 font-semibold underline hover:no-underline cursor-pointer"
+                    >
+                      Download
+                    </button>
+                  )}
+                </div>
+              )}
               <Input
                 aria-label="Semantic prompt query"
                 value={semanticDraft}
@@ -1323,7 +1352,7 @@ export function FilterSidebar({
                 onClick={onOpenSemanticModal}
                 className="w-full h-7 text-[11px] text-emerald-800 hover:bg-emerald-100/60"
               >
-                Manage / Add Shards
+                Manage / Add Topic Packs
               </Button>
             </form>
           )}
