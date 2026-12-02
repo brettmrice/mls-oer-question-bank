@@ -1,4 +1,18 @@
+import { expandSearchToken, type VocabularyIndex } from '@/lib/fuzzySearch';
 import type { FilterState, ManifestData, ShardManifest, SortOption } from '@/types/question';
+
+export const EMPTY_BANK_SELECTION = '__NONE__';
+export const EMPTY_BLOOM_SELECTION = '__NONE__';
+
+let activeSearchVocabulary: VocabularyIndex | null = null;
+
+export function setSearchVocabulary(vocab: VocabularyIndex | null): void {
+  activeSearchVocabulary = vocab;
+}
+
+export function getSearchVocabulary(): VocabularyIndex | null {
+  return activeSearchVocabulary;
+}
 
 export function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
@@ -65,6 +79,7 @@ export function buildWhereClause(
     excludeHierarchySubLevels?: boolean;
     excludeTopicScope?: boolean;
     excludeKeyword?: boolean;
+    vocab?: VocabularyIndex | null;
   } = {},
 ): string {
   const clauses: string[] = [];
@@ -124,11 +139,14 @@ export function buildWhereClause(
 
   const trimmedKeyword = options.excludeKeyword ? '' : filters.keyword.trim();
   if (trimmedKeyword.length > 0) {
+    const activeVocab = options.vocab !== undefined ? options.vocab : activeSearchVocabulary;
     const tokens = trimmedKeyword.split(/\s+/).filter(Boolean);
     for (const token of tokens) {
-      const escaped = escapeSqlLike(token);
-      clauses.push(
-        `(` +
+      const variants = expandSearchToken(token, activeVocab);
+      const variantClauses = variants.map((variant) => {
+        const escaped = escapeSqlLike(variant);
+        return (
+          `(` +
           `question_text ILIKE '%${escaped}%' ESCAPE '\\' OR ` +
           `objective ILIKE '%${escaped}%' ESCAPE '\\' OR ` +
           `ascp_path ILIKE '%${escaped}%' ESCAPE '\\' OR ` +
@@ -136,7 +154,13 @@ export function buildWhereClause(
           `options_json ILIKE '%${escaped}%' ESCAPE '\\' OR ` +
           `display_id ILIKE '%${escaped}%' ESCAPE '\\' OR ` +
           `id ILIKE '%${escaped}%' ESCAPE '\\'` +
-          `)`,
+          `)`
+        );
+      });
+      clauses.push(
+        variantClauses.length === 1
+          ? variantClauses[0]
+          : `(${variantClauses.join(' OR ')})`,
       );
     }
   }
@@ -332,7 +356,11 @@ export function buildAscpPathFacetQuery(parquetPaths: string[], filters: FilterS
   `.trim();
 }
 
-export function buildBloomFacetQuery(parquetPaths: string[], filters: FilterState): string {
+export function buildBloomFacetQuery(
+  parquetPaths: string[],
+  filters: FilterState,
+  options: { includeKeyword?: boolean } = {},
+): string {
   const source = formatParquetSource(parquetPaths);
   const topicOnlyFilters: FilterState = {
     ...filters,
@@ -341,7 +369,7 @@ export function buildBloomFacetQuery(parquetPaths: string[], filters: FilterStat
     difficultyMax: 10,
     questionTypes: [],
     subsetTags: [],
-    keyword: '',
+    keyword: options.includeKeyword ? filters.keyword : '',
   };
   const where = buildWhereClause(topicOnlyFilters);
   return `
@@ -349,6 +377,61 @@ export function buildBloomFacetQuery(parquetPaths: string[], filters: FilterStat
     FROM ${source}
     ${where}
   `.trim();
+}
+
+export function buildBankCountFacetQuery(parquetPaths: string[], filters: FilterState): string {
+  const source = formatParquetSource(parquetPaths);
+  const where = buildWhereClause(
+    {
+      ...filters,
+      bloomLevels: [],
+    },
+    {
+      excludeHierarchySubLevels: true,
+      excludeTopicScope: true,
+    },
+  );
+  return `
+    SELECT
+      discipline_code,
+      topic_code,
+      ascp_path,
+      COUNT(*)::INTEGER AS cnt
+    FROM ${source}
+    ${where}
+    GROUP BY discipline_code, topic_code, ascp_path
+  `.trim();
+}
+
+export function buildBloomCountFacetQuery(
+  parquetPaths: string[],
+  filters: FilterState,
+): string {
+  const source = formatParquetSource(parquetPaths);
+  const where = buildWhereClause({
+    ...filters,
+    bloomLevels: [],
+  });
+  return `
+    SELECT bloom_level, COUNT(*)::INTEGER AS cnt
+    FROM ${source}
+    ${where}
+    GROUP BY bloom_level
+  `.trim();
+}
+
+export function buildMatchingIdsQuery(
+  parquetPaths: string[],
+  filters: FilterState,
+  candidateIds: string[],
+): string {
+  const source = formatParquetSource(parquetPaths);
+  const where = buildWhereClause({
+    ...filters,
+    marks: [],
+    markConstraint: { includeIds: candidateIds },
+  });
+  return `SELECT DISTINCT id FROM ${source} ${where}`.trim();
 }
 
 const QUESTION_COLUMNS = `
@@ -401,13 +484,17 @@ export function buildSemanticCandidateQueries(
   const tokens = clinicalTokens.slice(0, 6);
   if (tokens.length > 0) {
     const tokenPredicates = tokens.map((tok) => {
-      const esc = escapeSqlLike(tok);
-      return (
-        `(question_text ILIKE '%${esc}%' ESCAPE '\\' OR ` +
-        `objective ILIKE '%${esc}%' ESCAPE '\\' OR ` +
-        `options_json ILIKE '%${esc}%' ESCAPE '\\' OR ` +
-        `leaf_topic ILIKE '%${esc}%' ESCAPE '\\')`
-      );
+      const variants = expandSearchToken(tok, activeSearchVocabulary);
+      const variantPreds = variants.map((variant) => {
+        const esc = escapeSqlLike(variant);
+        return (
+          `(question_text ILIKE '%${esc}%' ESCAPE '\\' OR ` +
+          `objective ILIKE '%${esc}%' ESCAPE '\\' OR ` +
+          `options_json ILIKE '%${esc}%' ESCAPE '\\' OR ` +
+          `leaf_topic ILIKE '%${esc}%' ESCAPE '\\')`
+        );
+      });
+      return variantPreds.length === 1 ? variantPreds[0] : `(${variantPreds.join(' OR ')})`;
     });
     const hitExpr = tokenPredicates
       .map((pred) => `CASE WHEN ${pred} THEN 1 ELSE 0 END`)

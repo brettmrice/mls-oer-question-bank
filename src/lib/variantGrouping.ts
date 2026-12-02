@@ -1,6 +1,6 @@
 export interface VariantGroupEntry<T> {
   item: T;
-  /** Number of unique matching items from the input list represented by this entry (1 + collapsed variants). */
+  /** Number of variants represented by this entry (1 + unique similarIds excluding self). */
   count: number;
 }
 
@@ -43,7 +43,6 @@ export function groupVariantItemsWithCounts<T>(
   getId: (item: T) => string,
   getSimilarIds: (item: T) => readonly string[],
 ): VariantGroupEntry<T>[] {
-  const presentIds = new Set(items.map(getId));
   const excluded = new Set<string>();
   const grouped: VariantGroupEntry<T>[] = [];
 
@@ -53,9 +52,11 @@ export function groupVariantItemsWithCounts<T>(
       continue;
     }
     excluded.add(id);
+    const seenForCard = new Set<string>([id]);
     let count = 1;
     for (const simId of getSimilarIds(item)) {
-      if (presentIds.has(simId) && !excluded.has(simId)) {
+      if (!seenForCard.has(simId)) {
+        seenForCard.add(simId);
         count += 1;
       }
       excluded.add(simId);

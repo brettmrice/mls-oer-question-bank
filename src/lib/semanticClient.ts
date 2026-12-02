@@ -452,7 +452,7 @@ export async function runHybridSemanticSearch(
   );
   return {
     items,
-    rawTotal: rankedItems.length,
+    rawTotal: groupedEntries.reduce((sum, entry) => sum + entry.count, 0),
     questionRanges,
     centroidSuggestions: workerResult.centroidSuggestions,
     embedMs: workerResult.embedMs,

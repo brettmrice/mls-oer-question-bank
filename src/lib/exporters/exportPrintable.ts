@@ -41,7 +41,7 @@ export function buildPrintableMarkdown(
       lines.push(
         `### ${idx + 1}. Answer: ${correct?.label ?? 'A'} (${q.displayId} • ${q.id})`,
       );
-      lines.push(`- **ASCP Path:** ${q.ascpPath}`);
+      lines.push(`- **Topic Path:** ${q.ascpPath}`);
       lines.push(`- **Bloom's / Difficulty:** ${q.bloomLevel} / ${q.difficulty}/10`);
       if (q.objective) lines.push(`- **Objective:** ${q.objective}`);
       for (const opt of q.options) {

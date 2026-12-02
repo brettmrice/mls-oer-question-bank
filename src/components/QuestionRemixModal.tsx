@@ -531,7 +531,7 @@ export function QuestionRemixModal({
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
-                      ASCP Subtopic
+                      Subtopic
                     </label>
                     <Input
                       value={ascpSubtopic}
@@ -554,7 +554,7 @@ export function QuestionRemixModal({
                 <div>
                   <div className="mb-1 flex items-center justify-between">
                     <label className="text-xs font-medium text-[var(--text-primary)]">
-                      Full ASCP Path (Topic-Leaf Breadcrumb)
+                      Full Topic Path (Topic-Leaf Breadcrumb)
                     </label>
                     {ascpPathManual && (
                       <button

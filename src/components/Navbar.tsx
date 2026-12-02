@@ -398,9 +398,8 @@ export function Navbar({
 
           <div className="space-y-3 overflow-y-auto px-6 py-4 text-sm text-[var(--text-secondary)]">
             <p className="text-[var(--text-primary)]">
-              An Open Educational Resource (OER) question bank for Medical Laboratory Science (MLS)
-              educators and students, aligned with ASCP Board of Certification (BOC) content
-              guidelines.
+              An Open Educational Resource (OER) question bank for laboratory science educators
+              and students, aligned with laboratory science certification content guidelines.
             </p>
             {manifest && (
               <p className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-3 py-2 text-xs">
@@ -412,13 +411,13 @@ export function Navbar({
                 <strong className="font-semibold text-[var(--text-primary)]">
                   {manifest.shards.length}
                 </strong>{' '}
-                ASCP topics.
+                topics.
               </p>
             )}
             <ul className="list-disc space-y-1.5 pl-5">
               <li>
                 <strong className="text-[var(--text-primary)]">Explore Bank:</strong> Browse and
-                filter questions by ASCP topic, difficulty, and keywords.
+                filter questions by topic, difficulty, and keywords.
               </li>
               <li>
                 <strong className="text-[var(--text-primary)]">Pre-Built Quizzes:</strong> Practice

@@ -4,6 +4,7 @@ import {
   type QuizRemixProvenance,
   type QuizWorkspaceRecord,
   type SavedQuestionRecord,
+  type SemanticSearchHistoryRecord,
 } from '@/lib/db';
 import type { MarkFilterTag, MarkQueryConstraint } from '@/types/question';
 
@@ -69,6 +70,7 @@ export interface WorkspaceBackupPayload {
   activeQuizId: string | null;
   quizzes: QuizWorkspaceRecord[];
   savedQuestions: SavedQuestionRecord[];
+  semanticSearchHistory?: SemanticSearchHistoryRecord[];
 }
 
 function createUuid(): string {
@@ -167,6 +169,17 @@ export async function deleteQuiz(quizId: string): Promise<void> {
   if (active === quizId) {
     const remaining = await listQuizzes();
     await setActiveQuizId(remaining[0]?.id ?? null);
+  }
+  const linkedEntries = await db.semanticSearchHistory
+    .filter((entry) => Boolean(entry.linkedQuizIds?.includes(quizId)))
+    .toArray();
+  if (linkedEntries.length > 0) {
+    await db.semanticSearchHistory.bulkPut(
+      linkedEntries.map((entry) => ({
+        ...entry,
+        linkedQuizIds: (entry.linkedQuizIds ?? []).filter((id) => id !== quizId),
+      })),
+    );
   }
 }
 
@@ -385,11 +398,48 @@ export async function getBackupStatus(): Promise<BackupStatus> {
   };
 }
 
+export async function listSemanticSearchHistory(): Promise<SemanticSearchHistoryRecord[]> {
+  return db.semanticSearchHistory.orderBy('timestamp').reverse().toArray();
+}
+
+const MAX_UNLOCKED_SEARCH_HISTORY = 200;
+
+export async function upsertSemanticSearchHistory(
+  entry: SemanticSearchHistoryRecord,
+): Promise<void> {
+  await db.semanticSearchHistory.put(entry);
+  const unlockedUnlinked = await db.semanticSearchHistory
+    .orderBy('timestamp')
+    .reverse()
+    .filter((item) => !item.locked && !(item.linkedQuizIds && item.linkedQuizIds.length > 0))
+    .toArray();
+  if (unlockedUnlinked.length > MAX_UNLOCKED_SEARCH_HISTORY) {
+    const toDelete = unlockedUnlinked.slice(MAX_UNLOCKED_SEARCH_HISTORY).map((item) => item.id);
+    await db.semanticSearchHistory.bulkDelete(toDelete);
+  }
+}
+
+export async function deleteSemanticSearchHistory(id: string): Promise<void> {
+  const existing = await db.semanticSearchHistory.get(id);
+  if (existing?.locked) return;
+  await db.semanticSearchHistory.delete(id);
+}
+
+export async function clearUnlockedSemanticSearchHistory(): Promise<void> {
+  const unlocked = await db.semanticSearchHistory
+    .filter((item) => !item.locked)
+    .toArray();
+  if (unlocked.length > 0) {
+    await db.semanticSearchHistory.bulkDelete(unlocked.map((item) => item.id));
+  }
+}
+
 export async function exportWorkspaceBackupJson(): Promise<string> {
-  const [quizzes, savedQuestions, activeQuizId] = await Promise.all([
+  const [quizzes, savedQuestions, activeQuizId, semanticSearchHistory] = await Promise.all([
     listQuizzes(),
     listSavedQuestions(),
     getActiveQuizId(),
+    listSemanticSearchHistory(),
   ]);
   const exportedAt = new Date().toISOString();
   await db.appState.put({ key: 'lastBackupAt', value: exportedAt });
@@ -401,6 +451,7 @@ export async function exportWorkspaceBackupJson(): Promise<string> {
     activeQuizId,
     quizzes,
     savedQuestions,
+    semanticSearchHistory,
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -414,29 +465,44 @@ export async function importWorkspaceBackupJson(
     throw new Error('Invalid MLS OER backup JSON: missing quizzes array.');
   }
   const bookmarks = Array.isArray(parsed.savedQuestions) ? parsed.savedQuestions : [];
+  const searchHistory = Array.isArray(parsed.semanticSearchHistory)
+    ? parsed.semanticSearchHistory
+    : [];
   const now = new Date().toISOString();
 
-  await db.transaction('rw', db.quizzes, db.savedQuestions, db.appState, async () => {
-    if (mode === 'replace') {
-      await db.quizzes.clear();
-      await db.savedQuestions.clear();
-    }
-    for (const quiz of parsed.quizzes!) {
-      if (!quiz?.id || !quiz?.name || !Array.isArray(quiz.questionIds)) continue;
-      await db.quizzes.put({
-        ...quiz,
-        customPoints: quiz.customPoints ?? {},
-      });
-    }
-    for (const bm of bookmarks) {
-      if (!bm?.questionId) continue;
-      await db.savedQuestions.put(bm);
-    }
-    if (parsed.activeQuizId) {
-      await db.appState.put({ key: 'activeQuizId', value: parsed.activeQuizId });
-    }
-    await db.appState.put({ key: 'lastBackupAt', value: now });
-  });
+  await db.transaction(
+    'rw',
+    db.quizzes,
+    db.savedQuestions,
+    db.semanticSearchHistory,
+    db.appState,
+    async () => {
+      if (mode === 'replace') {
+        await db.quizzes.clear();
+        await db.savedQuestions.clear();
+        await db.semanticSearchHistory.clear();
+      }
+      for (const quiz of parsed.quizzes!) {
+        if (!quiz?.id || !quiz?.name || !Array.isArray(quiz.questionIds)) continue;
+        await db.quizzes.put({
+          ...quiz,
+          customPoints: quiz.customPoints ?? {},
+        });
+      }
+      for (const bm of bookmarks) {
+        if (!bm?.questionId) continue;
+        await db.savedQuestions.put(bm);
+      }
+      for (const entry of searchHistory) {
+        if (!entry?.id || !entry?.prompt || !entry?.filters) continue;
+        await db.semanticSearchHistory.put(entry);
+      }
+      if (parsed.activeQuizId) {
+        await db.appState.put({ key: 'activeQuizId', value: parsed.activeQuizId });
+      }
+      await db.appState.put({ key: 'lastBackupAt', value: now });
+    },
+  );
 
   return {
     importedQuizzes: parsed.quizzes.length,

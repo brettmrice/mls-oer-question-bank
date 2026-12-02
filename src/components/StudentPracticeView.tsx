@@ -103,7 +103,7 @@ export function StudentPracticeView({
                 %)
               </h3>
               <p className="text-xs text-indigo-800">
-                Review each question below for full per-option rationales and ASCP topic
+                Review each question below for full per-option rationales and topic
                 mappings.
               </p>
             </div>
@@ -245,7 +245,7 @@ export function StudentPracticeView({
 
               {submitted && (
                 <div className="pt-1 text-[11px] text-[var(--text-secondary)]">
-                  <strong>ASCP Path:</strong> {formatAscpBreadcrumb(q.ascpPath)}
+                  <strong>Topic Path:</strong> {formatAscpBreadcrumb(q.ascpPath)}
                   {q.hint ? (
                     <>
                       {' '}• Hint: <FormattedText text={q.hint} />

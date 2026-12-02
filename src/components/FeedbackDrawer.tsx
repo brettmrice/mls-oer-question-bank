@@ -61,7 +61,7 @@ const FEEDBACK_CATEGORIES: Array<{
     id: 'taxonomy',
     label: 'Taxonomy / Mapping',
     apiLabel: 'taxonomy',
-    placeholder: 'Which ASCP topic code or question mapping looks mismatched?',
+    placeholder: 'Which topic code or question mapping looks mismatched?',
   },
   {
     id: 'prebuilt',

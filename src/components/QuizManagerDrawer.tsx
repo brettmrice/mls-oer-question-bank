@@ -13,6 +13,7 @@ import {
   GraduationCap,
   HardDrive,
   KeyRound,
+  Link2,
   LogOut,
   Pencil,
   Play,
@@ -28,7 +29,7 @@ import { QuizExportButtons } from '@/components/QuizExportButtons';
 import { GitHubIcon } from '@/components/ui/GitHubIcon';
 import { Badge, Button, Drawer, Input, Separator, Skeleton } from '@/components/ui/primitives';
 import { getGitHubConfig } from '@/config/github';
-import type { QuizWorkspaceRecord } from '@/lib/db';
+import type { QuizWorkspaceRecord, SemanticSearchHistoryRecord } from '@/lib/db';
 import { fetchQuestionsByIds } from '@/lib/duckdb';
 import { sanitizeFilename, triggerTextDownload } from '@/lib/exporters/download';
 import {
@@ -79,6 +80,8 @@ export interface QuizManagerDrawerProps {
   onSelectActiveQuiz: (quizId: string) => Promise<void>;
   onLaunchPractice: (title: string, questions: QuestionRecord[], subtitle?: string) => void;
   onNotice: (msg: string) => void;
+  linkedSemanticSearches?: SemanticSearchHistoryRecord[];
+  onRestoreSemanticSearch?: (entryId: string) => void;
 }
 
 type ManagerTab = 'questions' | 'blueprint' | 'export' | 'share';
@@ -98,6 +101,8 @@ export function QuizManagerDrawer({
   onSelectActiveQuiz,
   onLaunchPractice,
   onNotice,
+  linkedSemanticSearches = [],
+  onRestoreSemanticSearch,
 }: QuizManagerDrawerProps): React.ReactElement {
   const [activeTab, setActiveTab] = useState<ManagerTab>('questions');
   const [newQuizName, setNewQuizName] = useState('');
@@ -374,7 +379,7 @@ export function QuizManagerDrawer({
       onClose={onClose}
       maxWidthClass="max-w-3xl"
       title="My Quizzes & Export Workspace"
-      subtitle="Manage multiple quizzes, inspect ASCP blueprint coverage, export to LMS/Word, or share as Pre-Built."
+      subtitle="Manage multiple quizzes, inspect blueprint coverage, export to LMS/Word, or share as Pre-Built."
     >
       <div className="space-y-5">
         {/* Explicit No-Cloud-Backend Usage Storage Disclosure & Backup Guardrail */}
@@ -661,6 +666,40 @@ export function QuizManagerDrawer({
                   </span>
                 </div>
               )}
+
+              {(() => {
+                const quizLinkedSearches = linkedSemanticSearches.filter((s) =>
+                  s.linkedQuizIds?.includes(activeQuiz.id),
+                );
+                if (quizLinkedSearches.length === 0) return null;
+                return (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 dark:border-indigo-800/70 dark:bg-indigo-950/30 px-3 py-2 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-900 dark:text-indigo-200">
+                      <Link2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                      Linked Semantic Searches
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {quizLinkedSearches.map((entry) => (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          onClick={() => {
+                            onRestoreSemanticSearch?.(entry.id);
+                            onClose();
+                          }}
+                          title={entry.note ? `${entry.prompt} — ${entry.note}` : entry.prompt}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-white dark:border-indigo-700 dark:bg-slate-900 px-2 py-1 text-xs font-medium text-indigo-950 dark:text-indigo-100 hover:bg-indigo-100/70 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer"
+                        >
+                          <span className="max-w-[200px] truncate">{entry.prompt}</span>
+                          <Badge className="text-[10px] px-1.5 py-0 tabular-nums">
+                            {entry.resultCount.toLocaleString()}
+                          </Badge>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -668,8 +707,8 @@ export function QuizManagerDrawer({
         {/* Active Quiz Tabs */}
         {!activeQuiz ? (
           <div className="rounded-xl border border-dashed border-[var(--border-color)] p-8 text-center text-sm text-[var(--text-secondary)]">
-            Create your first quiz above to start adding questions, analyzing ASCP blueprint
-            balance, and exporting to D2L, QTI, Aiken, or Word.
+            Create your first quiz above to start adding questions and exporting to D2L, QTI,
+            Aiken, or Word.
           </div>
         ) : (
           <div className="space-y-4">
@@ -677,7 +716,7 @@ export function QuizManagerDrawer({
               {(
                 [
                   ['questions', `Questions (${activeQuiz.questionIds.length})`],
-                  ['blueprint', 'ASCP Blueprint'],
+                  ['blueprint', 'Blueprint'],
                   ['export', 'Export'],
                   ['share', 'Share as Pre-Built'],
                 ] as const

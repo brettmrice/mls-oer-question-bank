@@ -212,6 +212,23 @@ export async function isSemanticModelPreviouslyCached(): Promise<boolean> {
   return Boolean(state.value);
 }
 
+/**
+ * Returns manifest shard IDs that are up-to-date in local cache when the
+ * semantic embedding model is also cached, or an empty list otherwise.
+ */
+export async function getAutoUnlockCachedShardIds(manifest: ManifestData): Promise<string[]> {
+  const [modelReady, downloadedMap] = await Promise.all([
+    isSemanticModelPreviouslyCached(),
+    getDownloadedShardsMap(),
+  ]);
+  if (!modelReady) {
+    return [];
+  }
+  return manifest.shards
+    .filter((shard) => getShardCacheStatus(shard, downloadedMap.get(shard.shardId)) === 'cached')
+    .map((shard) => shard.shardId);
+}
+
 export async function markSemanticModelCached(modelId: string): Promise<void> {
   await db.appState.put({
     key: 'semanticModelReady',

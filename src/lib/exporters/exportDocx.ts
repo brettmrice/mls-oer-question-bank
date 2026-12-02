@@ -44,7 +44,7 @@ export async function buildDocxBlob(
       children: [
         new TableCell({
           width: { size: 55, type: WidthType.PERCENTAGE },
-          children: [new Paragraph({ children: [new TextRun({ text: 'ASCP Discipline', bold: true })] })],
+          children: [new Paragraph({ children: [new TextRun({ text: 'Discipline', bold: true })] })],
         }),
         new TableCell({
           width: { size: 22, type: WidthType.PERCENTAGE },
@@ -166,7 +166,7 @@ export async function buildDocxBlob(
         indent: { left: 240 },
         spacing: { after: 40 },
         children: [
-          new TextRun({ text: `ASCP Path: ${q.ascpPath}`, size: 18, color: '475569' }),
+          new TextRun({ text: `Topic Path: ${q.ascpPath}`, size: 18, color: '475569' }),
         ],
       }),
     );

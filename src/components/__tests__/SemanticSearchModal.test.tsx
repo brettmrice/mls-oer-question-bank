@@ -129,6 +129,24 @@ describe('SemanticSearchModal', () => {
     );
 
     const downloadBtn = screen.getByRole('button', { name: /Agree & Download Topic Packs/i });
+    // Defaults to "Select All" mode (all shards selected, custom selector collapsed), still disabled without consent
+    expect(screen.getByRole('radio', { name: /Select All Topic Packs/i })).toBeChecked();
+    expect(screen.queryByText('Chemistry')).not.toBeInTheDocument();
+    expect(downloadBtn).toBeDisabled();
+
+    // Expand custom selector for refinement
+    await user.click(screen.getByRole('radio', { name: /Select Custom Topic Packs/i }));
+
+    // Discipline names strip "Clinical" (e.g., "Clinical Chemistry" -> "Chemistry")
+    expect(screen.getByText('Chemistry')).toBeInTheDocument();
+    expect(screen.queryByText(/Clinical/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Select 1 or More Topic Packs \(2 selected\)/i)).toBeInTheDocument();
+
+    // Deselect all in Blood Banking and Chemistry so we start from 0, then verify download stays locked
+    const deselectAllButtons = screen.getAllByRole('button', { name: /Deselect All/i });
+    await user.click(deselectAllButtons[0]);
+    await user.click(deselectAllButtons[1]);
+    expect(screen.getByText(/Select 1 or More Topic Packs \(0 selected\)/i)).toBeInTheDocument();
     expect(downloadBtn).toBeDisabled();
 
     // Stage 1 pre-consent recommender highlights CH_01 for HbA1c
@@ -141,7 +159,7 @@ describe('SemanticSearchModal', () => {
     const selectAllButtons = screen.getAllByRole('button', { name: /Select All/i });
     await user.click(selectAllButtons[0]);
 
-    expect(screen.getByText(/Select 1 or More ASCP Topic Packs \(2 selected\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Select 1 or More Topic Packs \(2 selected\)/i)).toBeInTheDocument();
     // Still disabled without explicit consent checkbox
     expect(downloadBtn).toBeDisabled();
 
@@ -180,5 +198,37 @@ describe('SemanticSearchModal', () => {
       resolveDownload(['BB_01', 'CH_01']);
     });
     expect(onActivate).toHaveBeenCalledWith(['BB_01', 'CH_01'], 'hemolytic anemia HbA1c');
+  });
+
+  it('defaults to Select Custom when a subset is active, collapses on Select All, and expands on Stage 1 Recommender click', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <SemanticSearchModal
+        open={true}
+        manifest={MOCK_MANIFEST}
+        activeShardIds={['CH_01']}
+        onClose={vi.fn()}
+        onActivate={vi.fn()}
+      />,
+    );
+
+    // Subset active -> defaults to Select Custom (expanded)
+    expect(screen.getByRole('radio', { name: /Select Custom Topic Packs/i })).toBeChecked();
+    expect(screen.getByText(/Select 1 or More Topic Packs \(1 selected\)/i)).toBeInTheDocument();
+
+    // Switching to Select All selects all shards and collapses the custom selector
+    await user.click(screen.getByRole('radio', { name: /Select All Topic Packs/i }));
+    expect(screen.getByRole('radio', { name: /Select All Topic Packs/i })).toBeChecked();
+    expect(screen.queryByText(/Select 1 or More Topic Packs/i)).not.toBeInTheDocument();
+
+    // Interacting with Stage 1 Recommender switches back to Select Custom and expands
+    const recInput = screen.getByLabelText(/Smart Topic Pack Recommender/i);
+    await user.type(recInput, 'HbA1c');
+    const selectRecBtn = await screen.findByRole('button', { name: /Select Recommended/i });
+    await user.click(selectRecBtn);
+
+    expect(screen.getByRole('radio', { name: /Select Custom Topic Packs/i })).toBeChecked();
+    expect(screen.getByText(/Select 1 or More Topic Packs \(2 selected\)/i)).toBeInTheDocument();
   });
 });

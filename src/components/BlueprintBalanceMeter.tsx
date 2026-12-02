@@ -40,7 +40,7 @@ export function BlueprintBalanceMeter({
         <div className="flex items-center gap-2">
           <Target className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
           <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
-            ASCP Blueprint Balance Meter
+            Blueprint Balance Meter
           </h4>
         </div>
 

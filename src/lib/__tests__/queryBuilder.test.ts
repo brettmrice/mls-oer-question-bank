@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import { VocabularyIndex } from '@/lib/fuzzySearch';
 import {
   buildAscpPathFacetQuery,
+  buildBankCountFacetQuery,
   buildBloomFacetQuery,
   buildFacetQuery,
+  buildMatchingIdsQuery,
   buildOrderByClause,
   buildQuestionQuery,
   buildQuestionsByIdsQuery,
   buildSemanticCandidateQueries,
   buildVariantIndexQuery,
   buildWhereClause,
+  EMPTY_BANK_SELECTION,
   escapeSqlString,
   formatParquetSource,
   selectTargetShards,
@@ -260,5 +264,71 @@ describe('queryBuilder', () => {
     });
     expect(goodOrUnmarked).toContain("(id IN ('q_1') OR id NOT IN ('q_1', 'q_2'))");
     expect(goodOrUnmarked).toContain("id NOT IN ('q_2')");
+  });
+
+  it('builds matching IDs query scoped by topic and non-mark filters while ignoring marks', () => {
+    const sql = buildMatchingIdsQuery(
+      ['topics/BB_01.parquet'],
+      {
+        ...DEFAULT_FILTERS,
+        disciplines: ['BB'],
+        bloomLevels: ['AP'],
+        difficultyMin: 3,
+        difficultyMax: 7,
+        marks: ['good'],
+        markConstraint: { includeIds: ['q_other'] },
+      },
+      ['q_1', 'q_2'],
+    );
+    expect(sql).toContain('SELECT DISTINCT id FROM');
+    expect(sql).toContain("discipline_code IN ('BB')");
+    expect(sql).toContain("bloom_level IN ('AP')");
+    expect(sql).toContain('difficulty BETWEEN 3 AND 7');
+    expect(sql).toContain("id IN ('q_1', 'q_2')");
+    expect(sql).not.toContain('q_other');
+  });
+
+  it('builds bank count facet query ignoring topic scope and bloom levels while keeping keyword', () => {
+    const sql = buildBankCountFacetQuery(['topics/BB_01.parquet', 'topics/CH_01.parquet'], {
+      ...DEFAULT_FILTERS,
+      disciplines: ['BB'],
+      bloomLevels: ['RE'],
+      keyword: 'hemoglobin',
+    });
+    expect(sql).toContain('GROUP BY discipline_code, topic_code, ascp_path');
+    expect(sql).toContain("ILIKE '%hemoglobin%'");
+    expect(sql).not.toContain("discipline_code IN ('BB')");
+    expect(sql).not.toContain("bloom_level IN ('RE')");
+  });
+
+  it('includes keyword in Bloom facet query when includeKeyword option is true', () => {
+    const sql = buildBloomFacetQuery(
+      ['topics/CH_01.parquet'],
+      { ...DEFAULT_FILTERS, keyword: 'hemoglobin' },
+      { includeKeyword: true },
+    );
+    expect(sql).toContain("ILIKE '%hemoglobin%'");
+  });
+
+  it('returns no target shards when EMPTY_BANK_SELECTION sentinel is active', () => {
+    const shards = selectTargetShards(MOCK_MANIFEST, {
+      disciplines: [],
+      topicCodes: [EMPTY_BANK_SELECTION],
+      ascpPaths: [],
+    });
+    expect(shards).toHaveLength(0);
+  });
+
+  it('expands misspelled keyword tokens using VocabularyIndex in buildWhereClause', () => {
+    const vocab = new VocabularyIndex([
+      ['bacillus', 412],
+      ['bacilli', 120],
+    ]);
+    const where = buildWhereClause(
+      { ...DEFAULT_FILTERS, keyword: 'baccillus' },
+      { vocab },
+    );
+    expect(where).toContain("ILIKE '%baccillus%'");
+    expect(where).toContain("ILIKE '%bacillus%'");
   });
 });

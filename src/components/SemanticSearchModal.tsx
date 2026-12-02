@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Download,
   HardDrive,
@@ -47,6 +49,7 @@ export function SemanticSearchModal({
   onActivate,
 }: SemanticSearchModalProps): React.ReactElement | null {
   const [selectedIds, setSelectedIds] = useState<string[]>(activeShardIds);
+  const [selectionMode, setSelectionMode] = useState<'all' | 'custom'>('all');
   const [consentChecked, setConsentChecked] = useState<boolean>(false);
   const [recommenderQuery, setRecommenderQuery] = useState<string>(initialPrompt);
   const [cachedRecords, setCachedRecords] = useState<Map<string, DownloadedShardRecord>>(
@@ -67,16 +70,34 @@ export function SemanticSearchModal({
     setModelCached(modelOk);
   };
 
+  const allShardIds = useMemo(
+    () => manifest.shards.map((s) => s.shardId),
+    [manifest.shards],
+  );
+
+  const allShardsTotalBytes = useMemo(
+    () =>
+      manifest.shards.reduce(
+        (sum, s) => sum + s.vectors.bytes + s.ids.bytes,
+        0,
+      ),
+    [manifest.shards],
+  );
+
   useEffect(() => {
     if (!open) return;
-    setSelectedIds(activeShardIds);
+    const isAllOrEmpty =
+      allShardIds.length > 0 &&
+      (activeShardIds.length === 0 || activeShardIds.length === allShardIds.length);
+    setSelectionMode(isAllOrEmpty ? 'all' : 'custom');
+    setSelectedIds(isAllOrEmpty ? allShardIds : activeShardIds);
     setConsentChecked(false);
     setErrorMessage(null);
     if (initialPrompt) {
       setRecommenderQuery(initialPrompt);
     }
     refreshCacheState().catch(() => {});
-  }, [open, activeShardIds, initialPrompt]);
+  }, [open, activeShardIds, initialPrompt, allShardIds]);
 
   useEffect(() => {
     if (!open) return;
@@ -101,7 +122,7 @@ export function SemanticSearchModal({
       } else {
         map.set(s.disciplineCode, {
           code: s.disciplineCode,
-          name: s.disciplineName,
+          name: s.disciplineName.replace(/\bClinical\b\s*/gi, '').trim(),
           shards: [s],
         });
       }
@@ -161,6 +182,21 @@ export function SemanticSearchModal({
   const selectRecommended = () => {
     const recIds = recommendations.map((r) => r.shard.shardId);
     setSelectedIds((prev) => Array.from(new Set([...prev, ...recIds])));
+    setSelectionMode('custom');
+  };
+
+  const toggleRecommendedShard = (shardId: string) => {
+    toggleShard(shardId);
+    setSelectionMode('custom');
+  };
+
+  const handleSelectAllMode = () => {
+    setSelectionMode('all');
+    setSelectedIds(allShardIds);
+  };
+
+  const handleSelectCustomMode = () => {
+    setSelectionMode('custom');
   };
 
   const handleAgreeAndDownload = async () => {
@@ -263,7 +299,7 @@ export function SemanticSearchModal({
                     <button
                       key={rec.shard.shardId}
                       type="button"
-                      onClick={() => toggleShard(rec.shard.shardId)}
+                      onClick={() => toggleRecommendedShard(rec.shard.shardId)}
                       className={cn(
                         'flex items-start justify-between gap-2 rounded-lg border p-2.5 text-left text-xs transition cursor-pointer',
                         checked
@@ -346,12 +382,12 @@ export function SemanticSearchModal({
               )}
           </div>
 
-          {/* Multi-Shard Topic Selector */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                Select 1 or More ASCP Topic Packs ({selectedIds.length} selected)
-              </h3>
+          {/* Selection Mode: Select All vs Select Custom */}
+          <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-primary)] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                Topic Pack Selection
+              </span>
               {hasAnyCachedData && (
                 <Button
                   variant="ghost"
@@ -364,6 +400,102 @@ export function SemanticSearchModal({
                   Clear Cached Topic Packs
                 </Button>
               )}
+            </div>
+
+            <div
+              className="grid gap-2.5 sm:grid-cols-2"
+              role="radiogroup"
+              aria-label="Topic pack selection mode"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectionMode === 'all'}
+                disabled={isDownloading}
+                onClick={handleSelectAllMode}
+                className={cn(
+                  'flex items-center justify-between gap-3 rounded-lg border p-3 text-left transition cursor-pointer disabled:opacity-50',
+                  selectionMode === 'all'
+                    ? 'border-indigo-500 bg-[var(--bg-surface)] ring-1 ring-indigo-500'
+                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] hover:border-indigo-300',
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={cn(
+                      'flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
+                      selectionMode === 'all'
+                        ? 'border-indigo-600 bg-indigo-600'
+                        : 'border-[var(--border-color)] bg-[var(--bg-primary)]',
+                    )}
+                  >
+                    {selectionMode === 'all' && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      Select All Topic Packs
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                      {manifest.shards.length} packs • {formatBytes(allShardsTotalBytes)}
+                    </div>
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectionMode === 'custom'}
+                aria-expanded={selectionMode === 'custom'}
+                disabled={isDownloading}
+                onClick={handleSelectCustomMode}
+                className={cn(
+                  'flex items-center justify-between gap-3 rounded-lg border p-3 text-left transition cursor-pointer disabled:opacity-50',
+                  selectionMode === 'custom'
+                    ? 'border-indigo-500 bg-[var(--bg-surface)] ring-1 ring-indigo-500'
+                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] hover:border-indigo-300',
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={cn(
+                      'flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
+                      selectionMode === 'custom'
+                        ? 'border-indigo-600 bg-indigo-600'
+                        : 'border-[var(--border-color)] bg-[var(--bg-primary)]',
+                    )}
+                  >
+                    {selectionMode === 'custom' && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      Select Custom Topic Packs
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                      {selectedIds.length} of {manifest.shards.length} selected
+                    </div>
+                  </div>
+                </div>
+                {selectionMode === 'custom' ? (
+                  <ChevronUp className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Multi-Shard Topic Selector */}
+          {selectionMode === 'custom' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                Select 1 or More Topic Packs ({selectedIds.length} selected)
+              </h3>
             </div>
 
             <div className="grid gap-3 md:grid-cols-2">
@@ -432,7 +564,7 @@ export function SemanticSearchModal({
                                 />
                                 <span className="min-w-0">
                                   <span className="block text-xs font-medium text-[var(--text-primary)] truncate">
-                                    {shard.topicName}
+                                    {shard.topicName.replace(/\bClinical\b\s*/gi, '').trim()}
                                   </span>
                                   <span className="text-[11px] text-[var(--text-secondary)]">
                                     {shard.questionCount.toLocaleString()} questions •{' '}
@@ -497,6 +629,7 @@ export function SemanticSearchModal({
               })}
             </div>
           </div>
+          )}
 
           {errorMessage && (
             <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">

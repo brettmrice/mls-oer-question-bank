@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
@@ -7,14 +7,18 @@ import {
   ChevronsRight,
   ClipboardList,
   Database,
-  Download,
   ListFilter,
   SlidersHorizontal,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { FeedbackDrawer } from '@/components/FeedbackDrawer';
-import { FilterSidebar, TopicsFilterSummaryCard } from '@/components/FilterSidebar';
+import {
+  FilterSidebar,
+  type SemanticBankCounts,
+  type SemanticSearchHistoryEntry,
+  type SidebarMode,
+  TopicsFilterSummaryCard,
+} from '@/components/FilterSidebar';
 import { Navbar } from '@/components/Navbar';
 import { PreBuiltQuizzesView } from '@/components/PreBuiltQuizzesView';
 import { QuestionCard } from '@/components/QuestionCard';
@@ -22,6 +26,8 @@ import { QuestionErrataModal } from '@/components/QuestionErrataModal';
 import { QuestionRemixModal } from '@/components/QuestionRemixModal';
 import { QuizBuilderSidebar } from '@/components/QuizBuilderSidebar';
 import { QuizManagerDrawer } from '@/components/QuizManagerDrawer';
+import { SearchingPlaceholderList } from '@/components/SearchingPlaceholderList';
+import { SemanticSearchLogModal } from '@/components/SemanticSearchLogModal';
 import { SemanticSearchModal } from '@/components/SemanticSearchModal';
 import { StudentPracticeView } from '@/components/StudentPracticeView';
 import { OverflowBlurScrollArea } from '@/components/ui/OverflowBlurScrollArea';
@@ -29,18 +35,14 @@ import { TruncatedTextTooltip } from '@/components/ui/TruncatedTextTooltip';
 import { Button, Card, Skeleton } from '@/components/ui/primitives';
 import { getDataBaseUrl } from '@/config/dataSource';
 import { getGitHubConfig } from '@/config/github';
+import { useModeQueryData } from '@/hooks/useModeQueryData';
 import type {
   QuestionRating,
   QuizWorkspaceRecord,
   RemixedQuestionRecord,
   SavedQuestionRecord,
 } from '@/lib/db';
-import {
-  fetchQuestionsByIds,
-  queryAscpPathFacets,
-  queryAvailableBloomLevels,
-  queryQuestions,
-} from '@/lib/duckdb';
+import { fetchQuestionsByIds } from '@/lib/duckdb';
 import { fetchPrebuiltFromGist } from '@/lib/githubApi';
 import {
   completeGitHubOAuthCallback,
@@ -49,33 +51,41 @@ import {
   startGitHubOAuthFlow,
   type GitHubSession,
 } from '@/lib/githubAuth';
-import type { CentroidSuggestion, HybridRankedItem } from '@/lib/hybridRanker';
-import { fetchManifest, fetchPrebuiltCatalog } from '@/lib/manifest';
+import { VocabularyIndex } from '@/lib/fuzzySearch';
+import type { HybridRankedItem } from '@/lib/hybridRanker';
+import { fetchManifest, fetchPrebuiltCatalog, fetchVocabulary } from '@/lib/manifest';
 import {
   parsePrebuiltLocationHash,
   type PrebuiltSharePayload,
 } from '@/lib/prebuiltShare';
-import { selectTargetShards } from '@/lib/queryBuilder';
+import {
+  EMPTY_BANK_SELECTION,
+  EMPTY_BLOOM_SELECTION,
+  setSearchVocabulary,
+} from '@/lib/queryBuilder';
 import {
   addQuestionsToQuiz,
   buildMarkQueryConstraint,
+  clearUnlockedSemanticSearchHistory,
   createQuiz,
+  deleteSemanticSearchHistory,
   getActiveQuizId,
   getBackupStatus,
   listQuizzes,
   listSavedQuestions,
+  listSemanticSearchHistory,
   removeQuestionFromQuiz,
   setActiveQuizId as persistActiveQuizId,
   updateQuestionMark,
+  upsertSemanticSearchHistory,
   type BackupStatus,
 } from '@/lib/quizStore';
 import { deleteRemixedQuestion, listAllRemixes } from '@/lib/remixStore';
 import { runHybridSemanticSearch } from '@/lib/semanticClient';
-import { formatBytes } from '@/lib/utils';
-import type { QuestionRange } from '@/lib/variantGrouping';
+import { getAutoUnlockCachedShardIds } from '@/lib/shardCache';
+import { buildQuestionRanges, type QuestionRange } from '@/lib/variantGrouping';
 import {
   DEFAULT_FILTERS,
-  type AscpPathFacet,
   type FilterState,
   type ManifestData,
   type QuestionRecord,
@@ -105,6 +115,7 @@ export function App(): React.ReactElement {
 
   const [manifest, setManifest] = useState<ManifestData | null>(null);
   const [manifestError, setManifestError] = useState<string | null>(null);
+  const [searchVocabulary, setSearchVocabularyState] = useState<VocabularyIndex | null>(null);
 
   const [activeView, setActiveView] = useState<'explore' | 'prebuilt' | 'practice'>(
     'explore',
@@ -140,13 +151,36 @@ export function App(): React.ReactElement {
   );
   const noticeTimerRef = useRef<number | null>(null);
 
-  // Explorer Query State
-  const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
-  const [questions, setQuestions] = useState<QuestionRecord[]>([]);
-  const [questionRanges, setQuestionRanges] = useState<Record<string, QuestionRange>>({});
-  const [totalCount, setTotalCount] = useState<number>(0);
-  const [rawTotalCount, setRawTotalCount] = useState<number>(0);
+  // Explorer Query State (independent filter states for Explore vs Search modes)
+  const [sidebarMode, setSidebarMode] = useState<'explore' | 'search'>('explore');
+  const sidebarModeRef = useRef<SidebarMode>(sidebarMode);
+  sidebarModeRef.current = sidebarMode;
+  const [filtersByMode, setFiltersByMode] = useState<{
+    explore: FilterState;
+    search: FilterState;
+  }>({
+    explore: DEFAULT_FILTERS,
+    search: DEFAULT_FILTERS,
+  });
+  const filters = filtersByMode[sidebarMode];
+  const setExploreFilters = useCallback((updater: React.SetStateAction<FilterState>) => {
+    setFiltersByMode((prev) => ({
+      ...prev,
+      explore: typeof updater === 'function' ? updater(prev.explore) : updater,
+    }));
+  }, []);
+  const setSearchFilters = useCallback((updater: React.SetStateAction<FilterState>) => {
+    setFiltersByMode((prev) => ({
+      ...prev,
+      search: typeof updater === 'function' ? updater(prev.search) : updater,
+    }));
+  }, []);
   const [avgLoadTimeMs, setAvgLoadTimeMs] = useState<number>(0);
+  const [semanticLoadTimeMs, setSemanticLoadTimeMs] = useState<number | null>(null);
+  const [searchRunId, setSearchRunId] = useState<number>(0);
+  const [searchCompleteMs, setSearchCompleteMs] = useState<number | null>(null);
+  const searchStartedAtRef = useRef<number | null>(null);
+  const wasSearchingRef = useRef<boolean>(false);
   const loadTimeHistoryRef = useRef<Array<{ ts: number; ms: number }>>([]);
   const loadTimeTimerRef = useRef<number | null>(null);
 
@@ -180,6 +214,15 @@ export function App(): React.ReactElement {
     [refreshLoadTimeAvg],
   );
 
+  const resetLoadTimeHistory = useCallback(() => {
+    loadTimeHistoryRef.current = [];
+    if (loadTimeTimerRef.current !== null) {
+      window.clearInterval(loadTimeTimerRef.current);
+      loadTimeTimerRef.current = null;
+    }
+    setAvgLoadTimeMs(0);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (loadTimeTimerRef.current !== null) {
@@ -188,17 +231,10 @@ export function App(): React.ReactElement {
       }
     };
   }, []);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [loadingMore, setLoadingMore] = useState<boolean>(false);
-  const [queryError, setQueryError] = useState<string | null>(null);
   const [semanticVisibleCount, setSemanticVisibleCount] = useState<number>(
     DEFAULT_FILTERS.pageSize,
   );
-
-  const [ascpPathFacets, setAscpPathFacets] = useState<AscpPathFacet[]>([]);
-  const [availableBloomLevels, setAvailableBloomLevels] = useState<string[] | null>(null);
   const [requestedTopicCodes, setRequestedTopicCodes] = useState<string[]>([]);
-  const [facetsLoading, setFacetsLoading] = useState<boolean>(false);
 
   // Phase 3: Consent-gated multi-shard hybrid semantic search state
   const [semanticModalOpen, setSemanticModalOpen] = useState<boolean>(false);
@@ -206,19 +242,23 @@ export function App(): React.ReactElement {
   const [modalInitialPrompt, setModalInitialPrompt] = useState<string>('');
   const [activeSemanticShards, setActiveSemanticShards] = useState<string[]>([]);
   const [semanticPrompt, setSemanticPrompt] = useState<string>('');
-  const [semanticResults, setSemanticResults] = useState<HybridRankedItem[]>([]);
-  const [semanticRawTotal, setSemanticRawTotal] = useState<number>(0);
-  const [semanticQuestionRanges, setSemanticQuestionRanges] = useState<
+  const [unfilteredSemanticResults, setUnfilteredSemanticResults] = useState<HybridRankedItem[]>([]);
+  const [unfilteredSemanticRanges, setUnfilteredSemanticRanges] = useState<
     Record<string, QuestionRange>
   >({});
-  const [semanticMeta, setSemanticMeta] = useState<{
-    embedMs: number;
-    searchMs: number;
-    totalMs: number;
-    centroidSuggestions: CentroidSuggestion[];
-  } | null>(null);
   const [semanticLoading, setSemanticLoading] = useState<boolean>(false);
   const [semanticError, setSemanticError] = useState<string | null>(null);
+  const [semanticSearchHistory, setSemanticSearchHistory] = useState<
+    SemanticSearchHistoryEntry[]
+  >([]);
+  const [semanticLogModalOpen, setSemanticLogModalOpen] = useState<boolean>(false);
+  const [activeSemanticHistoryId, setActiveSemanticHistoryId] = useState<string | null>(null);
+  const activeSemanticHistoryIdRef = useRef<string | null>(null);
+  const activeKeywordHistoryIdRef = useRef<string | null>(null);
+  const semanticSearchHistoryRef = useRef<SemanticSearchHistoryEntry[]>([]);
+  useEffect(() => {
+    semanticSearchHistoryRef.current = semanticSearchHistory;
+  }, [semanticSearchHistory]);
 
   const [globalReveal, setGlobalReveal] = useState<boolean>(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
@@ -227,42 +267,164 @@ export function App(): React.ReactElement {
   const [mobileQuizBuilderOpen, setMobileQuizBuilderOpen] = useState<boolean>(false);
   const [focusNewQuizCounter, setFocusNewQuizCounter] = useState<number>(0);
   const [remixesByParent, setRemixesByParent] = useState<Record<string, RemixedQuestionRecord[]>>({});
+  const remixCountByParent = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const [parentId, recs] of Object.entries(remixesByParent)) {
+      if (recs.length > 0) {
+        counts[parentId] = recs.length;
+      }
+    }
+    return counts;
+  }, [remixesByParent]);
   const [remixModalState, setRemixModalState] = useState<{
     sourceQuestion: QuestionRecord;
     parentQuestionId: string;
     editingRemix?: RemixedQuestionRecord;
   } | null>(null);
 
-  const querySeqRef = useRef(0);
-  const facetSeqRef = useRef(0);
-  const bloomSeqRef = useRef(0);
   const semanticSeqRef = useRef(0);
   const questionListRef = useRef<HTMLDivElement>(null);
   const questionCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const [focusedQuestionId, setFocusedQuestionId] = useState<string | null>(null);
+  const scrollTopByModeRef = useRef<Record<SidebarMode, number>>({ explore: 0, search: 0 });
+  const prevSidebarModeRef = useRef<SidebarMode>(sidebarMode);
+  const [focusedQuestionIdByMode, setFocusedQuestionIdByMode] = useState<
+    Record<SidebarMode, string | null>
+  >({ explore: null, search: null });
+  const focusedQuestionId = focusedQuestionIdByMode[sidebarMode];
+  const setFocusedQuestionId = useCallback(
+    (updater: React.SetStateAction<string | null>) => {
+      const mode = sidebarModeRef.current;
+      setFocusedQuestionIdByMode((prev) => ({
+        ...prev,
+        [mode]: typeof updater === 'function' ? updater(prev[mode]) : updater,
+      }));
+    },
+    [],
+  );
 
-  const isSemanticActive =
+  const hasSearchSemantic =
     semanticPrompt.trim().length > 0 && activeSemanticShards.length > 0;
+  const isSemanticActive = sidebarMode === 'search' && hasSearchSemantic;
+
+  const searchModeFilters = filtersByMode.search;
+
+  const matchesSemanticBankScope = useCallback(
+    (q: QuestionRecord) => {
+      if (
+        searchModeFilters.disciplines.includes(EMPTY_BANK_SELECTION) ||
+        searchModeFilters.topicCodes.includes(EMPTY_BANK_SELECTION)
+      ) {
+        return false;
+      }
+      const hasBankSelection =
+        searchModeFilters.disciplines.length > 0 ||
+        searchModeFilters.topicCodes.length > 0 ||
+        searchModeFilters.ascpPaths.length > 0;
+      if (!hasBankSelection) return true;
+      if (searchModeFilters.disciplines.includes(q.disciplineCode)) return true;
+      if (searchModeFilters.topicCodes.includes(q.topicCode)) return true;
+      if (
+        q.ascpPath &&
+        searchModeFilters.ascpPaths.some(
+          (p) => q.ascpPath === p || q.ascpPath.startsWith(`${p} > `),
+        )
+      ) {
+        return true;
+      }
+      return false;
+    },
+    [
+      searchModeFilters.disciplines,
+      searchModeFilters.topicCodes,
+      searchModeFilters.ascpPaths,
+    ],
+  );
+
+  const semanticBankScopedResults = useMemo(() => {
+    if (!hasSearchSemantic) return [];
+    return unfilteredSemanticResults.filter((item) => matchesSemanticBankScope(item.question));
+  }, [hasSearchSemantic, unfilteredSemanticResults, matchesSemanticBankScope]);
+
+  const semanticResults = useMemo(() => {
+    if (!hasSearchSemantic) return [];
+    if (searchModeFilters.bloomLevels.length === 0) return semanticBankScopedResults;
+    if (searchModeFilters.bloomLevels.includes(EMPTY_BLOOM_SELECTION)) return [];
+    const allowedBloom = new Set(searchModeFilters.bloomLevels);
+    return semanticBankScopedResults.filter((item) => allowedBloom.has(item.question.bloomLevel));
+  }, [hasSearchSemantic, semanticBankScopedResults, searchModeFilters.bloomLevels]);
+
+  const semanticQuestionRanges = useMemo(() => {
+    if (!hasSearchSemantic) return {};
+    const ids: string[] = [];
+    const counts: number[] = [];
+    for (const item of semanticResults) {
+      const id = item.question.id;
+      const range = unfilteredSemanticRanges[id];
+      const baseCount = range ? range.end - range.start + 1 : 1;
+      ids.push(id);
+      counts.push(baseCount + (remixCountByParent[id] ?? 0));
+    }
+    return buildQuestionRanges(ids, counts, 1);
+  }, [hasSearchSemantic, semanticResults, unfilteredSemanticRanges, remixCountByParent]);
+
+  const semanticRawTotal = useMemo(() => {
+    if (!hasSearchSemantic) return 0;
+    let total = 0;
+    for (const item of semanticResults) {
+      const range = semanticQuestionRanges[item.question.id];
+      total += range ? range.end - range.start + 1 : 1;
+    }
+    return total;
+  }, [hasSearchSemantic, semanticResults, semanticQuestionRanges]);
+
+  const semanticBankCounts = useMemo<SemanticBankCounts | null>(() => {
+    if (!hasSearchSemantic) return null;
+    const byDiscipline = new Map<string, number>();
+    const byTopicCode = new Map<string, number>();
+    const byAscpPath = new Map<string, number>();
+    for (const item of unfilteredSemanticResults) {
+      const q = item.question;
+      const range = unfilteredSemanticRanges[q.id];
+      const count = range ? range.end - range.start + 1 : 1;
+      if (q.disciplineCode) {
+        byDiscipline.set(q.disciplineCode, (byDiscipline.get(q.disciplineCode) ?? 0) + count);
+      }
+      if (q.topicCode) {
+        byTopicCode.set(q.topicCode, (byTopicCode.get(q.topicCode) ?? 0) + count);
+      }
+      if (q.ascpPath) {
+        const segs = q.ascpPath
+          .split(' > ')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (let i = 1; i <= segs.length; i++) {
+          const prefix = segs.slice(0, i).join(' > ');
+          byAscpPath.set(prefix, (byAscpPath.get(prefix) ?? 0) + count);
+        }
+      }
+    }
+    return { byDiscipline, byTopicCode, byAscpPath };
+  }, [hasSearchSemantic, unfilteredSemanticResults, unfilteredSemanticRanges]);
 
   const { scopedSemanticShards, unloadedSelectedShards } = useMemo(() => {
     const hasBankSelection =
-      filters.disciplines.length > 0 ||
-      filters.topicCodes.length > 0 ||
-      filters.ascpPaths.length > 0;
+      searchModeFilters.disciplines.length > 0 ||
+      searchModeFilters.topicCodes.length > 0 ||
+      searchModeFilters.ascpPaths.length > 0;
     if (!manifest || !hasBankSelection) {
       return {
         scopedSemanticShards: activeSemanticShards,
         unloadedSelectedShards: [] as string[],
       };
     }
-    const allowedDiscs = new Set(filters.disciplines);
-    const allowedTopics = new Set(filters.topicCodes);
+    const allowedDiscs = new Set(searchModeFilters.disciplines);
+    const allowedTopics = new Set(searchModeFilters.topicCodes);
     const selectedBankShardIds = manifest.shards
       .filter(
         (s) =>
           allowedDiscs.has(s.disciplineCode) ||
           allowedTopics.has(s.topicCode) ||
-          filters.ascpPaths.some(
+          searchModeFilters.ascpPaths.some(
             (p) =>
               p === s.disciplineName ||
               p === `${s.disciplineName} > ${s.topicName}` ||
@@ -276,25 +438,25 @@ export function App(): React.ReactElement {
       scopedSemanticShards: activeSemanticShards.filter((id) => selectedSet.has(id)),
       unloadedSelectedShards: selectedBankShardIds.filter((id) => !activeSet.has(id)),
     };
-  }, [manifest, activeSemanticShards, filters.disciplines, filters.topicCodes, filters.ascpPaths]);
-
-  const hasSelectedTopics =
-    filters.disciplines.length > 0 ||
-    filters.topicCodes.length > 0 ||
-    filters.subtopics.length > 0 ||
-    filters.leafTopics.length > 0 ||
-    filters.ascpPaths.length > 0;
-  const showTopicSelectionPrompt = !hasSelectedTopics && !isSemanticActive;
+  }, [
+    manifest,
+    activeSemanticShards,
+    searchModeFilters.disciplines,
+    searchModeFilters.topicCodes,
+    searchModeFilters.ascpPaths,
+  ]);
 
   const refreshWorkspace = useCallback(async (preferredActiveId?: string | null) => {
-    const [quizList, storedActive, savedList, status, allRemixes] = await Promise.all([
+    const [quizList, storedActive, savedList, status, allRemixes, searchHistory] = await Promise.all([
       listQuizzes(),
       getActiveQuizId(),
       listSavedQuestions(),
       getBackupStatus(),
       listAllRemixes(),
+      listSemanticSearchHistory(),
     ]);
     setQuizzes(quizList);
+    setSemanticSearchHistory(searchHistory);
     const resolvedActive =
       preferredActiveId !== undefined
         ? preferredActiveId
@@ -331,13 +493,36 @@ export function App(): React.ReactElement {
       .catch((err: unknown) => {
         if (active) {
           setManifestError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
         }
       });
     return () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!manifest) return;
+    let active = true;
+    getAutoUnlockCachedShardIds(manifest)
+      .then((cachedIds) => {
+        if (!active || cachedIds.length === 0) return;
+        setActiveSemanticShards((prev) => (prev.length === 0 ? cachedIds : prev));
+      })
+      .catch(() => {});
+    fetchVocabulary(manifest)
+      .then((entries) => {
+        if (!active) return;
+        const idx = new VocabularyIndex(entries);
+        setSearchVocabulary(idx);
+        setSearchVocabularyState(idx);
+      })
+      .catch(() => {
+        // Gracefully fall back to exact matching if vocabulary.json is unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, [manifest]);
 
   const showNotice = useCallback((msg: string) => {
     const trimmed = msg.trim();
@@ -468,142 +653,300 @@ export function App(): React.ReactElement {
     return () => window.removeEventListener('hashchange', handleHash);
   }, [manifest, showNotice]);
 
-  const markCounts = useMemo(() => {
-    let good = 0;
-    let bad = 0;
-    let notes = 0;
-    for (const rec of savedMarksById.values()) {
-      if (rec.rating === 'good') good += 1;
-      if (rec.rating === 'bad') bad += 1;
-      if (rec.personalNote.trim().length > 0) notes += 1;
+  const relevantMarkedIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const [id, rec] of savedMarksById.entries()) {
+      if (rec.rating === 'good' || rec.rating === 'bad' || rec.personalNote.trim().length > 0) {
+        ids.push(id);
+      }
     }
-    return { good, bad, notes };
+    return ids;
   }, [savedMarksById]);
 
-  const markConstraint = useMemo(
-    () => buildMarkQueryConstraint(filters.marks, savedMarksById),
-    [filters.marks, savedMarksById],
-  );
-
-  const effectiveFilters = useMemo(
-    () => ({ ...filters, markConstraint }),
-    [filters, markConstraint],
-  );
-
-  useEffect(() => {
-    if (!manifest || isSemanticActive || activeView !== 'explore') return;
-    if (showTopicSelectionPrompt) {
-      querySeqRef.current += 1;
-      setQuestions([]);
-      setQuestionRanges({});
-      setTotalCount(0);
-      setRawTotalCount(0);
-      setLoading(false);
-      setLoadingMore(false);
-      setQueryError(null);
-      return;
-    }
-    const isInitialPage = effectiveFilters.page <= 1;
-    const seq = ++querySeqRef.current;
-    if (isInitialPage) {
-      setLoading(true);
-      setLoadingMore(false);
+  const handleExploreInitialQueryStart = useCallback(() => {
+    scrollTopByModeRef.current.explore = 0;
+    if (sidebarModeRef.current === 'explore') {
       questionListRef.current?.scrollTo({ top: 0 });
-    } else {
-      setLoadingMore(true);
     }
-    setQueryError(null);
+  }, []);
 
-    queryQuestions(manifest, effectiveFilters)
-      .then((res) => {
-        if (seq !== querySeqRef.current) return;
-        if (isInitialPage) {
-          setQuestions(res.items);
-          setQuestionRanges(res.questionRanges);
-        } else {
-          setQuestions((prev) => {
-            const seen = new Set(prev.map((q) => q.id));
-            const next = [...prev];
-            for (const item of res.items) {
-              if (!seen.has(item.id)) {
-                seen.add(item.id);
-                next.push(item);
-              }
-            }
-            return next;
-          });
-          setQuestionRanges((prev) => ({ ...prev, ...res.questionRanges }));
-        }
-        setTotalCount(res.total);
-        setRawTotalCount(res.rawTotal);
-        recordLoadTime(res.elapsedMs);
-        setLoading(false);
-        setLoadingMore(false);
-      })
-      .catch((err: unknown) => {
-        if (seq !== querySeqRef.current) return;
-        setQueryError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
-        setLoadingMore(false);
-      });
-  }, [manifest, effectiveFilters, isSemanticActive, activeView, showTopicSelectionPrompt]);
+  const handleSearchInitialQueryStart = useCallback(() => {
+    scrollTopByModeRef.current.search = 0;
+    resetLoadTimeHistory();
+    searchStartedAtRef.current = performance.now();
+    setSearchCompleteMs(null);
+    setSearchRunId((prev) => prev + 1);
+    if (sidebarModeRef.current === 'search') {
+      questionListRef.current?.scrollTo({ top: 0 });
+    }
+  }, [resetLoadTimeHistory]);
 
-  const semanticFilterKey = useMemo(
+  const handleKeywordQuerySuccess = useCallback(
+    (rawTotal: number, trimmedKeyword: string, snapshotFilters: FilterState) => {
+      const currentKwId = activeKeywordHistoryIdRef.current;
+      const existingKw = currentKwId
+        ? semanticSearchHistoryRef.current.find((entry) => entry.id === currentKwId)
+        : undefined;
+      if (existingKw && existingKw.prompt === trimmedKeyword && !existingKw.locked) {
+        const updated: SemanticSearchHistoryEntry = {
+          ...existingKw,
+          kind: 'keyword',
+          prompt: trimmedKeyword,
+          resultCount: rawTotal,
+          filters: snapshotFilters,
+          timestamp: Date.now(),
+        };
+        activeSemanticHistoryIdRef.current = existingKw.id;
+        setActiveSemanticHistoryId(existingKw.id);
+        setSemanticSearchHistory((prev) =>
+          prev.map((entry) => (entry.id === existingKw.id ? updated : entry)),
+        );
+        upsertSemanticSearchHistory(updated).catch(() => {});
+      } else if (!existingKw || existingKw.prompt !== trimmedKeyword) {
+        const newId = `kw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const created: SemanticSearchHistoryEntry = {
+          id: newId,
+          kind: 'keyword',
+          prompt: trimmedKeyword,
+          resultCount: rawTotal,
+          filters: snapshotFilters,
+          activeSemanticShards: [],
+          timestamp: Date.now(),
+        };
+        activeKeywordHistoryIdRef.current = newId;
+        activeSemanticHistoryIdRef.current = newId;
+        setActiveSemanticHistoryId(newId);
+        setSemanticSearchHistory((prev) => [created, ...prev]);
+        upsertSemanticSearchHistory(created).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const handleKeywordQueryCleared = useCallback(() => {
+    activeKeywordHistoryIdRef.current = null;
+    const activeEntry = activeSemanticHistoryIdRef.current
+      ? semanticSearchHistoryRef.current.find((e) => e.id === activeSemanticHistoryIdRef.current)
+      : undefined;
+    if (activeEntry?.kind === 'keyword') {
+      activeSemanticHistoryIdRef.current = null;
+      setActiveSemanticHistoryId(null);
+    }
+  }, []);
+
+  const exploreQueryData = useModeQueryData({
+    mode: 'explore',
+    manifest,
+    activeView,
+    filters: filtersByMode.explore,
+    setModeFilters: setExploreFilters,
+    savedMarksById,
+    relevantMarkedIds,
+    requestedTopicCodes,
+    recordLoadTime,
+    onInitialQueryStart: handleExploreInitialQueryStart,
+    remixCountByParent,
+  });
+
+  const searchQueryData = useModeQueryData({
+    mode: 'search',
+    manifest,
+    activeView,
+    filters: filtersByMode.search,
+    setModeFilters: setSearchFilters,
+    savedMarksById,
+    relevantMarkedIds,
+    requestedTopicCodes,
+    recordLoadTime,
+    onInitialQueryStart: handleSearchInitialQueryStart,
+    onKeywordQuerySuccess: handleKeywordQuerySuccess,
+    onKeywordQueryCleared: handleKeywordQueryCleared,
+    hasSearchSemantic,
+    semanticBankScopedResults,
+    semanticResults,
+    unfilteredSemanticRanges,
+    scopedSemanticShards,
+    remixCountByParent,
+  });
+
+  const activeModeData = sidebarMode === 'explore' ? exploreQueryData : searchQueryData;
+  const {
+    questions,
+    questionRanges,
+    totalCount,
+    rawTotalCount,
+    loading,
+    loadingMore,
+    queryError,
+    keywordLoadTimeMs,
+    ascpPathFacets,
+    facetsLoading,
+    availableBloomLevels,
+    bloomCounts,
+    markCounts,
+    hasSearchKeyword,
+    showTopicSelectionPrompt,
+    loadedQuestionCount,
+  } = activeModeData;
+
+  const searchMarkConstraint = useMemo(
+    () => buildMarkQueryConstraint(searchModeFilters.marks, savedMarksById),
+    [searchModeFilters.marks, savedMarksById],
+  );
+
+  const effectiveSearchFilters = useMemo(
+    () => ({ ...searchModeFilters, markConstraint: searchMarkConstraint }),
+    [searchModeFilters, searchMarkConstraint],
+  );
+
+  const semanticBaseFilterKey = useMemo(
     () =>
       JSON.stringify({
-        subtopics: filters.subtopics,
-        leafTopics: filters.leafTopics,
-        ascpPaths: filters.ascpPaths,
-        bloomLevels: filters.bloomLevels,
-        difficultyMin: filters.difficultyMin,
-        difficultyMax: filters.difficultyMax,
-        subsetTags: filters.subsetTags,
-        questionTypes: filters.questionTypes,
-        marks: filters.marks,
-        markConstraint,
+        subtopics: searchModeFilters.subtopics,
+        leafTopics: searchModeFilters.leafTopics,
+        difficultyMin: searchModeFilters.difficultyMin,
+        difficultyMax: searchModeFilters.difficultyMax,
+        subsetTags: searchModeFilters.subsetTags,
+        questionTypes: searchModeFilters.questionTypes,
+        marks: searchModeFilters.marks,
+        markConstraint: searchMarkConstraint,
       }),
-    [filters, markConstraint],
+    [searchModeFilters, searchMarkConstraint],
   );
 
   useEffect(() => {
-    if (!manifest || !isSemanticActive) return;
-    if (scopedSemanticShards.length === 0) {
+    if (!manifest || !hasSearchSemantic) {
       semanticSeqRef.current += 1;
-      setSemanticResults([]);
-      setSemanticRawTotal(0);
-      setSemanticMeta(null);
-      setSemanticLoading(false);
-      setSemanticError(null);
+      searchStartedAtRef.current = null;
+      setSearchCompleteMs(null);
+      setUnfilteredSemanticResults([]);
+      setUnfilteredSemanticRanges({});
+      setSemanticLoadTimeMs(null);
       return;
     }
     const seq = ++semanticSeqRef.current;
+    resetLoadTimeHistory();
+    searchStartedAtRef.current = performance.now();
+    setSearchCompleteMs(null);
+    setSearchRunId((prev) => prev + 1);
+    setUnfilteredSemanticResults([]);
+    setUnfilteredSemanticRanges({});
+    setSemanticLoadTimeMs(null);
     setSemanticLoading(true);
     setSemanticError(null);
 
-    runHybridSemanticSearch(manifest, semanticPrompt, scopedSemanticShards, effectiveFilters)
+    const unfilteredFilters: FilterState = {
+      ...effectiveSearchFilters,
+      disciplines: [],
+      topicCodes: [],
+      ascpPaths: [],
+      bloomLevels: [],
+    };
+
+    runHybridSemanticSearch(manifest, semanticPrompt, activeSemanticShards, unfilteredFilters)
       .then((out) => {
         if (seq !== semanticSeqRef.current) return;
-        setSemanticResults(out.items);
+        setUnfilteredSemanticResults(out.items);
+        setUnfilteredSemanticRanges(out.questionRanges);
         setSemanticVisibleCount(DEFAULT_FILTERS.pageSize);
-        questionListRef.current?.scrollTo({ top: 0 });
-        setSemanticRawTotal(out.rawTotal);
-        setSemanticQuestionRanges(out.questionRanges);
-        setSemanticMeta({
-          embedMs: out.embedMs,
-          searchMs: out.searchMs,
-          totalMs: out.totalMs,
-          centroidSuggestions: out.centroidSuggestions,
-        });
+        scrollTopByModeRef.current.search = 0;
+        if (sidebarModeRef.current === 'search') {
+          questionListRef.current?.scrollTo({ top: 0 });
+        }
         recordLoadTime(out.totalMs);
+        setSemanticLoadTimeMs(out.totalMs);
         setSemanticLoading(false);
       })
       .catch((err: unknown) => {
         if (seq !== semanticSeqRef.current) return;
+        setSemanticLoadTimeMs(null);
         setSemanticError(err instanceof Error ? err.message : String(err));
         setSemanticLoading(false);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, semanticPrompt, scopedSemanticShards, semanticFilterKey]);
+  }, [manifest, hasSearchSemantic, semanticPrompt, activeSemanticShards, semanticBaseFilterKey]);
+
+  useEffect(() => {
+    if (!manifest || !hasSearchSemantic || semanticLoading) return;
+    const resultCount = Math.max(semanticRawTotal, semanticResults.length);
+    const snapshotFilters: FilterState = {
+      ...searchModeFilters,
+      disciplines: [...searchModeFilters.disciplines],
+      topicCodes: [...searchModeFilters.topicCodes],
+      subtopics: [...searchModeFilters.subtopics],
+      leafTopics: [...searchModeFilters.leafTopics],
+      ascpPaths: [...searchModeFilters.ascpPaths],
+      bloomLevels: [...searchModeFilters.bloomLevels],
+      subsetTags: [...searchModeFilters.subsetTags],
+      questionTypes: [...searchModeFilters.questionTypes],
+      marks: [...searchModeFilters.marks],
+      markConstraint: searchModeFilters.markConstraint
+        ? {
+            ...searchModeFilters.markConstraint,
+            includeIds: searchModeFilters.markConstraint.includeIds
+              ? [...searchModeFilters.markConstraint.includeIds]
+              : undefined,
+            allMarkedIds: searchModeFilters.markConstraint.allMarkedIds
+              ? [...searchModeFilters.markConstraint.allMarkedIds]
+              : undefined,
+            excludeIds: searchModeFilters.markConstraint.excludeIds
+              ? [...searchModeFilters.markConstraint.excludeIds]
+              : undefined,
+          }
+        : undefined,
+    };
+    const currentId = activeSemanticHistoryIdRef.current;
+    const existing = currentId
+      ? semanticSearchHistoryRef.current.find((entry) => entry.id === currentId)
+      : undefined;
+    if (existing && !existing.locked) {
+      const updated: SemanticSearchHistoryEntry = {
+        ...existing,
+        resultCount,
+        filters: snapshotFilters,
+        activeSemanticShards: [...activeSemanticShards],
+        timestamp: Date.now(),
+      };
+      setSemanticSearchHistory((prev) =>
+        prev.map((entry) => (entry.id === existing.id ? updated : entry)),
+      );
+      upsertSemanticSearchHistory(updated).catch(() => {});
+    } else if (!existing) {
+      const newId = `sem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const created: SemanticSearchHistoryEntry = {
+        id: newId,
+        kind: 'semantic',
+        prompt: semanticPrompt.trim(),
+        resultCount,
+        filters: snapshotFilters,
+        activeSemanticShards: [...activeSemanticShards],
+        timestamp: Date.now(),
+      };
+      activeSemanticHistoryIdRef.current = newId;
+      setActiveSemanticHistoryId(newId);
+      setSemanticSearchHistory((prev) => [created, ...prev]);
+      upsertSemanticSearchHistory(created).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    manifest,
+    hasSearchSemantic,
+    semanticLoading,
+    semanticPrompt,
+    semanticResults,
+    semanticRawTotal,
+    activeSemanticShards,
+    searchModeFilters.disciplines,
+    searchModeFilters.topicCodes,
+    searchModeFilters.ascpPaths,
+    searchModeFilters.bloomLevels,
+    searchModeFilters.difficultyMin,
+    searchModeFilters.difficultyMax,
+    searchModeFilters.questionTypes,
+    searchModeFilters.subsetTags,
+    searchModeFilters.marks,
+    searchModeFilters.markConstraint,
+  ]);
 
   const ensureTopicFacets = useCallback((codes: string[]) => {
     setRequestedTopicCodes((prev) => {
@@ -619,127 +962,209 @@ export function App(): React.ReactElement {
     });
   }, []);
 
-  const facetKey = useMemo(
-    () =>
-      JSON.stringify({
-        requestedTopicCodes,
-        disciplines: filters.disciplines,
-        topicCodes: filters.topicCodes,
-        ascpPaths: filters.ascpPaths,
-        bloomLevels: filters.bloomLevels,
-        difficultyMin: filters.difficultyMin,
-        difficultyMax: filters.difficultyMax,
-        subsetTags: filters.subsetTags,
-        questionTypes: filters.questionTypes,
-        keyword: filters.keyword,
-      }),
-    [filters, requestedTopicCodes],
+  const applyModeFilterPatch = useCallback(
+    (
+      prev: Record<SidebarMode, FilterState>,
+      targetMode: SidebarMode,
+      patch: Partial<FilterState>,
+    ): Record<SidebarMode, FilterState> => ({
+      ...prev,
+      [targetMode]: { ...prev[targetMode], ...patch },
+    }),
+    [],
   );
 
-  useEffect(() => {
-    if (!manifest) return;
-    const requestedSet = new Set(requestedTopicCodes);
-    const activeShards =
-      filters.disciplines.length > 0 ||
-      filters.topicCodes.length > 0 ||
-      filters.ascpPaths.length > 0
-        ? selectTargetShards(manifest, filters)
-        : [];
-    for (const s of activeShards) {
-      requestedSet.add(s.topicCode);
-    }
-    const targetShards = manifest.shards.filter((s) => requestedSet.has(s.topicCode));
-    if (targetShards.length === 0) {
-      setAscpPathFacets([]);
-      setFacetsLoading(false);
-      return;
-    }
-    const seq = ++facetSeqRef.current;
-    setFacetsLoading(true);
-    queryAscpPathFacets(targetShards, filters)
-      .then((facets) => {
-        if (seq !== facetSeqRef.current) return;
-        setAscpPathFacets(facets);
-        setFacetsLoading(false);
-      })
-      .catch(() => {
-        if (seq !== facetSeqRef.current) return;
-        setAscpPathFacets([]);
-        setFacetsLoading(false);
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, facetKey]);
-
-  const bloomScopeKey = useMemo(
-    () =>
-      JSON.stringify({
-        disciplines: filters.disciplines,
-        topicCodes: filters.topicCodes,
-        ascpPaths: filters.ascpPaths,
-        subtopics: filters.subtopics,
-        leafTopics: filters.leafTopics,
-      }),
-    [
-      filters.disciplines,
-      filters.topicCodes,
-      filters.ascpPaths,
-      filters.subtopics,
-      filters.leafTopics,
-    ],
+  const updateExploreFilters = useCallback(
+    (patch: Partial<FilterState>) => {
+      setFiltersByMode((prev) => applyModeFilterPatch(prev, 'explore', patch));
+    },
+    [applyModeFilterPatch],
   );
 
-  useEffect(() => {
-    if (!manifest) return;
-    const hasTopicScope =
-      filters.disciplines.length > 0 ||
-      filters.topicCodes.length > 0 ||
-      filters.ascpPaths.length > 0;
-    if (!hasTopicScope) {
-      bloomSeqRef.current += 1;
-      setAvailableBloomLevels(null);
-      setFilters((prev) =>
-        prev.bloomLevels.length === 0 ? prev : { ...prev, bloomLevels: [], page: 1 },
-      );
-      return;
-    }
+  const updateSearchFilters = useCallback(
+    (patch: Partial<FilterState>) => {
+      if (typeof patch.keyword === 'string' && patch.keyword.trim().length > 0) {
+        activeSemanticHistoryIdRef.current = null;
+        setActiveSemanticHistoryId(null);
+        setSemanticPrompt('');
+        setUnfilteredSemanticResults([]);
+        setUnfilteredSemanticRanges({});
+      }
+      setFiltersByMode((prev) => applyModeFilterPatch(prev, 'search', patch));
+    },
+    [applyModeFilterPatch],
+  );
 
-    const targetShards = selectTargetShards(manifest, filters);
-    if (targetShards.length === 0) {
-      bloomSeqRef.current += 1;
-      setAvailableBloomLevels([]);
-      setFilters((prev) =>
-        prev.bloomLevels.length === 0 ? prev : { ...prev, bloomLevels: [], page: 1 },
-      );
-      return;
-    }
-
-    const seq = ++bloomSeqRef.current;
-    queryAvailableBloomLevels(targetShards, filters)
-      .then((presentLevels) => {
-        if (seq !== bloomSeqRef.current) return;
-        setAvailableBloomLevels(presentLevels);
-        setFilters((prev) => ({
-          ...prev,
-          bloomLevels: presentLevels,
-          page: 1,
-        }));
-      })
-      .catch(() => {
-        if (seq !== bloomSeqRef.current) return;
-        setAvailableBloomLevels(null);
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manifest, bloomScopeKey]);
-
-  const updateFilters = useCallback((patch: Partial<FilterState>) => {
-    setFilters((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const updateFilters = useCallback(
+    (patch: Partial<FilterState>) => {
+      if (
+        sidebarMode === 'search' &&
+        typeof patch.keyword === 'string' &&
+        patch.keyword.trim().length > 0
+      ) {
+        activeSemanticHistoryIdRef.current = null;
+        setActiveSemanticHistoryId(null);
+        setSemanticPrompt('');
+        setUnfilteredSemanticResults([]);
+        setUnfilteredSemanticRanges({});
+      }
+      setFiltersByMode((prev) => applyModeFilterPatch(prev, sidebarMode, patch));
+    },
+    [applyModeFilterPatch, sidebarMode],
+  );
 
   const resetFilters = useCallback(() => {
-    setFilters(DEFAULT_FILTERS);
+    setFiltersByMode((prev) => applyModeFilterPatch(prev, sidebarMode, DEFAULT_FILTERS));
+    if (sidebarMode === 'search') {
+      activeKeywordHistoryIdRef.current = null;
+      activeSemanticHistoryIdRef.current = null;
+      setActiveSemanticHistoryId(null);
+      setSemanticPrompt('');
+      setUnfilteredSemanticResults([]);
+      setUnfilteredSemanticRanges({});
+    }
+  }, [applyModeFilterPatch, sidebarMode]);
+
+  const handleClearKeywordSearch = useCallback(() => {
+    activeKeywordHistoryIdRef.current = null;
+    activeSemanticHistoryIdRef.current = null;
+    setActiveSemanticHistoryId(null);
+    setFiltersByMode((prev) => applyModeFilterPatch(prev, 'search', DEFAULT_FILTERS));
+  }, [applyModeFilterPatch]);
+
+  const handleSubmitSemanticPrompt = useCallback(
+    (prompt: string) => {
+      activeKeywordHistoryIdRef.current = null;
+      activeSemanticHistoryIdRef.current = null;
+      setActiveSemanticHistoryId(null);
+      setSemanticPrompt(prompt);
+      updateSearchFilters({
+        keyword: '',
+        disciplines: [],
+        topicCodes: [],
+        ascpPaths: [],
+        subtopics: [],
+        leafTopics: [],
+        bloomLevels: [],
+        page: 1,
+      });
+    },
+    [updateSearchFilters],
+  );
+
+  const handleClearSemanticPrompt = useCallback(() => {
+    activeSemanticHistoryIdRef.current = null;
+    setActiveSemanticHistoryId(null);
     setSemanticPrompt('');
-    setSemanticResults([]);
-    setSemanticMeta(null);
+    setUnfilteredSemanticResults([]);
+    setUnfilteredSemanticRanges({});
+    setFiltersByMode((prev) => applyModeFilterPatch(prev, 'search', DEFAULT_FILTERS));
+  }, [applyModeFilterPatch]);
+
+  const handleRestoreSemanticHistory = useCallback(
+    (entryId: string) => {
+      const entry = semanticSearchHistory.find((item) => item.id === entryId);
+      if (!entry) return;
+      activeSemanticHistoryIdRef.current = entry.id;
+      setActiveSemanticHistoryId(entry.id);
+      setActiveView('explore');
+      setSidebarMode('search');
+      if (entry.kind === 'keyword') {
+        activeKeywordHistoryIdRef.current = entry.id;
+        setSemanticPrompt('');
+        setUnfilteredSemanticResults([]);
+        setUnfilteredSemanticRanges({});
+        setFiltersByMode((prev) =>
+          applyModeFilterPatch(prev, 'search', {
+            ...DEFAULT_FILTERS,
+            ...entry.filters,
+            keyword: entry.prompt,
+            page: 1,
+          }),
+        );
+      } else {
+        activeKeywordHistoryIdRef.current = null;
+        setSemanticPrompt(entry.prompt);
+        setFiltersByMode((prev) =>
+          applyModeFilterPatch(prev, 'search', {
+            ...DEFAULT_FILTERS,
+            ...entry.filters,
+            keyword: '',
+            page: 1,
+          }),
+        );
+      }
+    },
+    [applyModeFilterPatch, semanticSearchHistory],
+  );
+
+  const handleToggleSemanticLock = useCallback((entryId: string) => {
+    setSemanticSearchHistory((prev) =>
+      prev.map((entry) => {
+        if (entry.id !== entryId) return entry;
+        const updated = { ...entry, locked: !entry.locked };
+        upsertSemanticSearchHistory(updated).catch(() => {});
+        return updated;
+      }),
+    );
+  }, []);
+
+  const handleDeleteSemanticHistory = useCallback((entryId: string) => {
+    const target = semanticSearchHistoryRef.current.find((e) => e.id === entryId);
+    if (target?.locked) return;
+    setSemanticSearchHistory((prev) => prev.filter((entry) => entry.id !== entryId));
+    if (activeKeywordHistoryIdRef.current === entryId) {
+      activeKeywordHistoryIdRef.current = null;
+    }
+    if (activeSemanticHistoryIdRef.current === entryId) {
+      activeSemanticHistoryIdRef.current = null;
+      setActiveSemanticHistoryId(null);
+    }
+    deleteSemanticSearchHistory(entryId).catch(() => {});
+  }, []);
+
+  const handleClearUnlockedSemanticHistory = useCallback(() => {
+    setSemanticSearchHistory((prev) => prev.filter((entry) => Boolean(entry.locked)));
+    const activeKwEntry = activeKeywordHistoryIdRef.current
+      ? semanticSearchHistoryRef.current.find((e) => e.id === activeKeywordHistoryIdRef.current)
+      : undefined;
+    if (activeKwEntry && !activeKwEntry.locked) {
+      activeKeywordHistoryIdRef.current = null;
+    }
+    const activeEntry = activeSemanticHistoryIdRef.current
+      ? semanticSearchHistoryRef.current.find((e) => e.id === activeSemanticHistoryIdRef.current)
+      : undefined;
+    if (activeEntry && !activeEntry.locked) {
+      activeSemanticHistoryIdRef.current = null;
+      setActiveSemanticHistoryId(null);
+    }
+    clearUnlockedSemanticSearchHistory().catch(() => {});
+  }, []);
+
+  const handleToggleSemanticQuizLink = useCallback((entryId: string, quizId: string) => {
+    setSemanticSearchHistory((prev) =>
+      prev.map((entry) => {
+        if (entry.id !== entryId) return entry;
+        const current = entry.linkedQuizIds ?? [];
+        const nextLinked = current.includes(quizId)
+          ? current.filter((id) => id !== quizId)
+          : [...current, quizId];
+        const updated = { ...entry, linkedQuizIds: nextLinked };
+        upsertSemanticSearchHistory(updated).catch(() => {});
+        return updated;
+      }),
+    );
+  }, []);
+
+  const handleUpdateSemanticNote = useCallback((entryId: string, note: string) => {
+    setSemanticSearchHistory((prev) =>
+      prev.map((entry) => {
+        if (entry.id !== entryId) return entry;
+        const updated = { ...entry, note: note || undefined };
+        upsertSemanticSearchHistory(updated).catch(() => {});
+        return updated;
+      }),
+    );
   }, []);
 
   const openSemanticModal = useCallback(
@@ -826,19 +1251,6 @@ export function App(): React.ReactElement {
   const displayedSelectedCount = isSemanticActive
     ? Math.max(semanticRawTotal, semanticResults.length)
     : rawTotalCount;
-  const loadedQuestionCount = useMemo(() => {
-    if (!manifest || showTopicSelectionPrompt) return 0;
-    if (isSemanticActive) {
-      const activeSet = new Set(scopedSemanticShards);
-      return manifest.shards
-        .filter((s) => activeSet.has(s.shardId))
-        .reduce((sum, s) => sum + s.questionCount, 0);
-    }
-    return selectTargetShards(manifest, filters).reduce(
-      (sum, s) => sum + s.questionCount,
-      0,
-    );
-  }, [manifest, showTopicSelectionPrompt, isSemanticActive, scopedSemanticShards, filters]);
   const displayedItems = useMemo(() => {
     if (isSemanticActive) {
       return semanticResults.slice(0, semanticVisibleCount).map((item) => ({
@@ -854,6 +1266,14 @@ export function App(): React.ReactElement {
       semanticMatch: undefined,
     }));
   }, [isSemanticActive, semanticResults, semanticVisibleCount, questions]);
+
+  useLayoutEffect(() => {
+    if (prevSidebarModeRef.current === sidebarMode) return;
+    prevSidebarModeRef.current = sidebarMode;
+    const container = questionListRef.current;
+    if (!container) return;
+    container.scrollTop = scrollTopByModeRef.current[sidebarMode];
+  }, [sidebarMode]);
 
   useEffect(() => {
     if (showTopicSelectionPrompt || displayedItems.length === 0) {
@@ -918,6 +1338,14 @@ export function App(): React.ReactElement {
     };
 
     let rafId: number | null = null;
+    const handleScroll = () => {
+      scrollTopByModeRef.current[sidebarModeRef.current] = container.scrollTop;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        computeFocusedQuestion();
+      });
+    };
     const scheduleUpdate = () => {
       if (rafId !== null) return;
       rafId = window.requestAnimationFrame(() => {
@@ -927,7 +1355,7 @@ export function App(): React.ReactElement {
     };
 
     computeFocusedQuestion();
-    container.addEventListener('scroll', scheduleUpdate, { passive: true });
+    container.addEventListener('scroll', handleScroll, { passive: true });
 
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -939,16 +1367,56 @@ export function App(): React.ReactElement {
 
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      container.removeEventListener('scroll', scheduleUpdate);
+      container.removeEventListener('scroll', handleScroll);
       if (resizeObserver) {
         resizeObserver.disconnect();
       } else {
         window.removeEventListener('resize', scheduleUpdate);
       }
     };
-  }, [displayedItems]);
+  }, [displayedItems, showTopicSelectionPrompt, setFocusedQuestionId]);
 
   const isBusy = isSemanticActive ? semanticLoading : loading;
+  const isSearchSearching = isSemanticActive
+    ? semanticLoading
+    : hasSearchKeyword && loading;
+  const [searchElapsedMs, setSearchElapsedMs] = useState<number>(0);
+
+  useEffect(() => {
+    const hasCompletedQuery = isSemanticActive
+      ? semanticLoadTimeMs !== null
+      : hasSearchKeyword && keywordLoadTimeMs !== null;
+
+    if (!isSearchSearching) {
+      if (wasSearchingRef.current && hasCompletedQuery && searchStartedAtRef.current !== null) {
+        setSearchCompleteMs(performance.now() - searchStartedAtRef.current);
+      } else if (!isSemanticActive && !hasSearchKeyword) {
+        searchStartedAtRef.current = null;
+        setSearchCompleteMs(null);
+      }
+      wasSearchingRef.current = false;
+      setSearchElapsedMs(0);
+      return;
+    }
+
+    wasSearchingRef.current = true;
+    const startedAt = searchStartedAtRef.current ?? performance.now();
+    searchStartedAtRef.current = startedAt;
+    setSearchElapsedMs(performance.now() - startedAt);
+    const intervalId = window.setInterval(() => {
+      setSearchElapsedMs(performance.now() - startedAt);
+    }, 10);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [
+    isSearchSearching,
+    searchRunId,
+    isSemanticActive,
+    hasSearchKeyword,
+    semanticLoadTimeMs,
+    keywordLoadTimeMs,
+  ]);
   const hasMore = isSemanticActive
     ? semanticVisibleCount < semanticResults.length
     : questions.length < totalCount;
@@ -977,7 +1445,8 @@ export function App(): React.ReactElement {
       return;
     }
 
-    setFilters((prev) => ({ ...prev, page: prev.page + 1 }));
+    const setActiveFilters = sidebarMode === 'explore' ? setExploreFilters : setSearchFilters;
+    setActiveFilters((prev) => ({ ...prev, page: prev.page + 1 }));
   }, [
     showTopicSelectionPrompt,
     activeView,
@@ -988,6 +1457,9 @@ export function App(): React.ReactElement {
     displayedItems.length,
     isSemanticActive,
     semanticResults.length,
+    sidebarMode,
+    setExploreFilters,
+    setSearchFilters,
   ]);
 
   if (manifestError) {
@@ -1203,8 +1675,40 @@ export function App(): React.ReactElement {
                   <FilterSidebar
                     manifest={manifest}
                     filters={filters}
+                    sidebarMode={sidebarMode}
+                    onChangeSidebarMode={setSidebarMode}
+                    exploreFilters={filtersByMode.explore}
+                    searchFilters={filtersByMode.search}
+                    explorePanelData={{
+                      ascpPathFacets: exploreQueryData.ascpPathFacets,
+                      availableBloomLevels: exploreQueryData.availableBloomLevels,
+                      bloomCounts: exploreQueryData.bloomCounts,
+                      difficultyCount: exploreQueryData.showTopicSelectionPrompt
+                        ? 0
+                        : exploreQueryData.rawTotalCount,
+                      markCounts: exploreQueryData.markCounts,
+                      loadedCount: exploreQueryData.loadedQuestionCount,
+                      facetsLoading: exploreQueryData.facetsLoading,
+                    }}
+                    searchPanelData={{
+                      ascpPathFacets: searchQueryData.ascpPathFacets,
+                      availableBloomLevels: searchQueryData.availableBloomLevels,
+                      bloomCounts: searchQueryData.bloomCounts,
+                      difficultyCount: searchQueryData.showTopicSelectionPrompt
+                        ? 0
+                        : hasSearchSemantic
+                          ? Math.max(semanticRawTotal, semanticResults.length)
+                          : searchQueryData.rawTotalCount,
+                      markCounts: searchQueryData.markCounts,
+                      loadedCount: searchQueryData.loadedQuestionCount,
+                      facetsLoading: searchQueryData.facetsLoading,
+                    }}
+                    onUpdateExploreFilters={updateExploreFilters}
+                    onUpdateSearchFilters={updateSearchFilters}
                     ascpPathFacets={ascpPathFacets}
                     availableBloomLevels={availableBloomLevels}
+                    bloomCounts={bloomCounts}
+                    difficultyCount={showTopicSelectionPrompt ? 0 : displayedSelectedCount}
                     markCounts={markCounts}
                     loadedCount={loadedQuestionCount}
                     facetsLoading={facetsLoading}
@@ -1213,6 +1717,16 @@ export function App(): React.ReactElement {
                     unloadedSemanticShards={unloadedSelectedShards}
                     semanticPrompt={semanticPrompt}
                     semanticLoading={semanticLoading}
+                    semanticBankCounts={
+                      hasSearchSemantic
+                        ? semanticBankCounts
+                        : searchQueryData.hasSearchKeyword
+                          ? searchQueryData.keywordBankCounts
+                          : null
+                    }
+                    semanticSearchHistory={semanticSearchHistory}
+                    activeSemanticHistoryId={activeSemanticHistoryId}
+                    searchVocabulary={searchVocabulary}
                     onUpdateFilters={updateFilters}
                     onResetFilters={resetFilters}
                     onOpenSemanticModal={() => openSemanticModal()}
@@ -1221,15 +1735,11 @@ export function App(): React.ReactElement {
                         Array.from(new Set([...activeSemanticShards, ...unloadedSelectedShards])),
                       )
                     }
-                    onSubmitSemanticPrompt={(prompt) => {
-                      setSemanticPrompt(prompt);
-                      updateFilters({ page: 1 });
-                    }}
-                    onClearSemanticPrompt={() => {
-                      setSemanticPrompt('');
-                      setSemanticResults([]);
-                      setSemanticMeta(null);
-                    }}
+                    onSubmitSemanticPrompt={handleSubmitSemanticPrompt}
+                    onClearSemanticPrompt={handleClearSemanticPrompt}
+                    onClearKeywordSearch={handleClearKeywordSearch}
+                    onRestoreSemanticHistory={handleRestoreSemanticHistory}
+                    onOpenSemanticLogModal={() => setSemanticLogModalOpen(true)}
                   />
                 ) : (
                   <div className="space-y-4">
@@ -1279,8 +1789,40 @@ export function App(): React.ReactElement {
                     <FilterSidebar
                       manifest={manifest}
                       filters={filters}
+                      sidebarMode={sidebarMode}
+                      onChangeSidebarMode={setSidebarMode}
+                      exploreFilters={filtersByMode.explore}
+                      searchFilters={filtersByMode.search}
+                      explorePanelData={{
+                        ascpPathFacets: exploreQueryData.ascpPathFacets,
+                        availableBloomLevels: exploreQueryData.availableBloomLevels,
+                        bloomCounts: exploreQueryData.bloomCounts,
+                        difficultyCount: exploreQueryData.showTopicSelectionPrompt
+                          ? 0
+                          : exploreQueryData.rawTotalCount,
+                        markCounts: exploreQueryData.markCounts,
+                        loadedCount: exploreQueryData.loadedQuestionCount,
+                        facetsLoading: exploreQueryData.facetsLoading,
+                      }}
+                      searchPanelData={{
+                        ascpPathFacets: searchQueryData.ascpPathFacets,
+                        availableBloomLevels: searchQueryData.availableBloomLevels,
+                        bloomCounts: searchQueryData.bloomCounts,
+                        difficultyCount: searchQueryData.showTopicSelectionPrompt
+                          ? 0
+                          : hasSearchSemantic
+                            ? Math.max(semanticRawTotal, semanticResults.length)
+                            : searchQueryData.rawTotalCount,
+                        markCounts: searchQueryData.markCounts,
+                        loadedCount: searchQueryData.loadedQuestionCount,
+                        facetsLoading: searchQueryData.facetsLoading,
+                      }}
+                      onUpdateExploreFilters={updateExploreFilters}
+                      onUpdateSearchFilters={updateSearchFilters}
                       ascpPathFacets={ascpPathFacets}
                       availableBloomLevels={availableBloomLevels}
+                      bloomCounts={bloomCounts}
+                      difficultyCount={showTopicSelectionPrompt ? 0 : displayedSelectedCount}
                       markCounts={markCounts}
                       loadedCount={loadedQuestionCount}
                       facetsLoading={facetsLoading}
@@ -1289,6 +1831,16 @@ export function App(): React.ReactElement {
                       unloadedSemanticShards={unloadedSelectedShards}
                       semanticPrompt={semanticPrompt}
                       semanticLoading={semanticLoading}
+                      semanticBankCounts={
+                        hasSearchSemantic
+                          ? semanticBankCounts
+                          : searchQueryData.hasSearchKeyword
+                            ? searchQueryData.keywordBankCounts
+                            : null
+                      }
+                      semanticSearchHistory={semanticSearchHistory}
+                      activeSemanticHistoryId={activeSemanticHistoryId}
+                      searchVocabulary={searchVocabulary}
                       onUpdateFilters={updateFilters}
                       onResetFilters={resetFilters}
                       onOpenSemanticModal={() => {
@@ -1301,14 +1853,13 @@ export function App(): React.ReactElement {
                           Array.from(new Set([...activeSemanticShards, ...unloadedSelectedShards])),
                         );
                       }}
-                      onSubmitSemanticPrompt={(prompt) => {
-                        setSemanticPrompt(prompt);
-                        updateFilters({ page: 1 });
-                      }}
-                      onClearSemanticPrompt={() => {
-                        setSemanticPrompt('');
-                        setSemanticResults([]);
-                        setSemanticMeta(null);
+                      onSubmitSemanticPrompt={handleSubmitSemanticPrompt}
+                      onClearSemanticPrompt={handleClearSemanticPrompt}
+                      onClearKeywordSearch={handleClearKeywordSearch}
+                      onRestoreSemanticHistory={handleRestoreSemanticHistory}
+                      onOpenSemanticLogModal={() => {
+                        setMobileFiltersOpen(false);
+                        setSemanticLogModalOpen(true);
                       }}
                     />
                   </OverflowBlurScrollArea>
@@ -1319,84 +1870,6 @@ export function App(): React.ReactElement {
 
           {/* Main Content Area */}
           <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
-            {/* Active Semantic Search + Stage 2 Centroid Suggestions */}
-            {isSemanticActive && (
-              <Card className="shrink-0 border-indigo-200 bg-indigo-50/50 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-indigo-950">
-                    <Sparkles className="h-4 w-4 text-indigo-600" />
-                    <span>
-                      Hybrid RRF ranking for{' '}
-                      <strong className="font-semibold">&ldquo;{semanticPrompt}&rdquo;</strong> across{' '}
-                      <span className="font-mono">
-                        {scopedSemanticShards.length > 0
-                          ? scopedSemanticShards.join(', ')
-                          : 'no downloaded packs in current Question Bank selection'}
-                      </span>
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => openSemanticModal()}
-                    >
-                      Add / Manage Topic Packs
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        setSemanticPrompt('');
-                        setSemanticResults([]);
-                        setSemanticMeta(null);
-                      }}
-                    >
-                      Exit Semantic Search
-                    </Button>
-                  </div>
-                </div>
-
-                {manifest &&
-                  semanticMeta &&
-                  semanticMeta.centroidSuggestions.length > 0 && (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3 space-y-2">
-                      <p className="text-xs font-semibold text-amber-950">
-                        Related non-active topics detected via centroid routing:
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        {semanticMeta.centroidSuggestions.map((sugg) => {
-                          const shard = manifest.shards.find(
-                            (s) => s.shardId === sugg.shardId,
-                          );
-                          if (!shard) return null;
-                          const sz = shard.vectors.bytes + shard.ids.bytes;
-                          return (
-                            <Button
-                              key={sugg.shardId}
-                              variant="outline"
-                              size="sm"
-                              onClick={() =>
-                                openSemanticModal(
-                                  Array.from(
-                                    new Set([...activeSemanticShards, shard.shardId]),
-                                  ),
-                                  semanticPrompt,
-                                )
-                              }
-                              className="border-amber-300 bg-white text-amber-950 hover:bg-amber-100/70"
-                            >
-                              <Download className="h-3.5 w-3.5 text-amber-700" />
-                              Include {shard.topicCode}: {shard.topicName} ({formatBytes(sz)})
-                            </Button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-              </Card>
-            )}
-
             {(queryError || semanticError) && (
               <Card className="shrink-0 border-rose-200 bg-rose-50/70 p-4 text-sm text-rose-900">
                 <strong className="font-semibold">Query Error: </strong>
@@ -1431,19 +1904,13 @@ export function App(): React.ReactElement {
                   </div>
                 </Card>
               </div>
-            ) : isBusy && displayedItems.length === 0 ? (
+            ) : isSearchSearching || (isBusy && displayedItems.length === 0) ? (
               <OverflowBlurScrollArea
                 className="min-h-0 flex-1"
                 scrollClassName="px-1 pt-1"
-                contentClassName="space-y-4"
+                contentClassName="space-y-4 min-h-[200%]"
               >
-                {Array.from({ length: 4 }).map((_, i) => (
-                  <Card key={i} className="p-5 space-y-3">
-                    <Skeleton className="h-5 w-2/3" />
-                    <Skeleton className="h-4 w-full" />
-                    <Skeleton className="h-20 w-full" />
-                  </Card>
-                ))}
+                <SearchingPlaceholderList />
               </OverflowBlurScrollArea>
             ) : displayedItems.length === 0 ? (
               <Card className="shrink-0 p-10 text-center space-y-3">
@@ -1530,7 +1997,11 @@ export function App(): React.ReactElement {
             )}
 
             {/* Question Position Status */}
-            {!showTopicSelectionPrompt && displayedTotal > 0 && (() => {
+            {!showTopicSelectionPrompt &&
+              (displayedTotal > 0 ||
+                isSearchSearching ||
+                (isSemanticActive && semanticLoadTimeMs !== null) ||
+                (hasSearchKeyword && keywordLoadTimeMs !== null)) && (() => {
               const activeQuestionRanges = isSemanticActive
                 ? semanticQuestionRanges
                 : questionRanges;
@@ -1545,27 +2016,37 @@ export function App(): React.ReactElement {
               const displayedQuestionTotal = isSemanticActive
                 ? Math.max(semanticRawTotal, semanticResults.length)
                 : Math.max(rawTotalCount, totalCount);
-              const questionPositionLabel = focusedQuestionRange
-                ? focusedQuestionRange.end > focusedQuestionRange.start
-                  ? `${focusedQuestionRange.start.toLocaleString()}–${focusedQuestionRange.end.toLocaleString()}`
-                  : focusedQuestionRange.start.toLocaleString()
-                : '1';
+              const questionPositionLabel =
+                displayedQuestionTotal === 0
+                  ? '—'
+                  : focusedQuestionRange
+                    ? focusedQuestionRange.end > focusedQuestionRange.start
+                      ? `${focusedQuestionRange.start.toLocaleString()}–${focusedQuestionRange.end.toLocaleString()}`
+                      : focusedQuestionRange.start.toLocaleString()
+                    : '1';
+              const questionTotalLabel =
+                displayedQuestionTotal === 0
+                  ? '—'
+                  : displayedQuestionTotal.toLocaleString();
+
+              const activeSearchLoadTimeMs = isSemanticActive
+                ? semanticLoadTimeMs
+                : hasSearchKeyword
+                  ? keywordLoadTimeMs
+                  : null;
+              const completedSearchMs =
+                isSemanticActive || hasSearchKeyword
+                  ? (searchCompleteMs ?? activeSearchLoadTimeMs)
+                  : null;
+              const searchStatusLabel = isSearchSearching
+                ? `Searching… ${(searchElapsedMs / 1000).toFixed(2)}s`
+                : completedSearchMs !== null
+                  ? `Search Complete in ${(completedSearchMs / 1000).toFixed(1)}s`
+                  : null;
 
               return (
               <Card className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                <span className="text-xs text-[var(--text-secondary)]">
-                  Question{' '}
-                  <strong className="text-[var(--text-primary)]">{questionPositionLabel}</strong> of{' '}
-                  <strong className="text-[var(--text-primary)]">
-                    {displayedQuestionTotal.toLocaleString()}
-                  </strong>
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  {loadingMore && (
-                    <span className="text-xs text-[var(--text-secondary)]">
-                      Loading more…
-                    </span>
-                  )}
+                <div className="flex min-w-fit flex-1 items-center justify-start">
                   {!isSemanticActive && (
                     <select
                       aria-label="Sort questions"
@@ -1573,15 +2054,34 @@ export function App(): React.ReactElement {
                       onChange={(e) =>
                         updateFilters({ sortBy: e.target.value as SortOption, page: 1 })
                       }
-                      className="h-8 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)]"
+                      className="h-8 shrink-0 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)]"
                     >
                       <option value="difficulty_asc">Sort: Difficulty (1 → 10)</option>
                       <option value="difficulty_desc">Sort: Difficulty (10 → 1)</option>
                       <option value="bloom_asc">Sort: Bloom (RE → AN)</option>
                       <option value="bloom_desc">Sort: Bloom (AN → RE)</option>
-                      <option value="topic_asc">Sort: ASCP Topic (A → Z)</option>
-                      <option value="topic_desc">Sort: ASCP Topic (Z → A)</option>
+                      <option value="topic_asc">Sort: Topic (A → Z)</option>
+                      <option value="topic_desc">Sort: Topic (Z → A)</option>
                     </select>
+                  )}
+                </div>
+                <span className="shrink-0 text-center text-xs text-[var(--text-secondary)]">
+                  Question{' '}
+                  <strong className="text-[var(--text-primary)]">{questionPositionLabel}</strong> of{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {questionTotalLabel}
+                  </strong>
+                </span>
+                <div className="flex min-w-fit flex-1 flex-wrap items-center justify-end gap-2">
+                  {loadingMore && (
+                    <span className="text-xs text-[var(--text-secondary)]">
+                      Loading more…
+                    </span>
+                  )}
+                  {searchStatusLabel && (
+                    <span className="text-xs tabular-nums text-[var(--text-secondary)]">
+                      {searchStatusLabel}
+                    </span>
                   )}
                 </div>
               </Card>
@@ -1708,8 +2208,8 @@ export function App(): React.ReactElement {
               setActiveSemanticShards(shardIds);
               if (shardIds.length === 0) {
                 setSemanticPrompt('');
-                setSemanticResults([]);
-                setSemanticMeta(null);
+                setUnfilteredSemanticResults([]);
+                setUnfilteredSemanticRanges({});
               } else {
                 const selectedSet = new Set(shardIds);
                 const byDisc = new Map<string, typeof manifest.shards>();
@@ -1730,17 +2230,18 @@ export function App(): React.ReactElement {
                     }
                   }
                 }
-                updateFilters({
-                  disciplines: nextDisciplines,
-                  topicCodes: nextTopicCodes,
-                  ascpPaths: [],
-                  subtopics: [],
-                  leafTopics: [],
-                  page: 1,
-                });
                 if (promptHint) {
                   setActiveView('explore');
-                  setSemanticPrompt(promptHint);
+                  handleSubmitSemanticPrompt(promptHint);
+                } else {
+                  updateFilters({
+                    disciplines: nextDisciplines,
+                    topicCodes: nextTopicCodes,
+                    ascpPaths: [],
+                    subtopics: [],
+                    leafTopics: [],
+                    page: 1,
+                  });
                 }
               }
             }}
@@ -1763,6 +2264,21 @@ export function App(): React.ReactElement {
               setActiveView('practice');
             }}
             onNotice={showNotice}
+            linkedSemanticSearches={semanticSearchHistory}
+            onRestoreSemanticSearch={handleRestoreSemanticHistory}
+          />
+          <SemanticSearchLogModal
+            open={semanticLogModalOpen}
+            onClose={() => setSemanticLogModalOpen(false)}
+            entries={semanticSearchHistory}
+            activeEntryId={isSemanticActive || hasSearchKeyword ? activeSemanticHistoryId : null}
+            quizzes={quizzes}
+            onRestoreEntry={handleRestoreSemanticHistory}
+            onToggleLock={handleToggleSemanticLock}
+            onDeleteEntry={handleDeleteSemanticHistory}
+            onClearUnlocked={handleClearUnlockedSemanticHistory}
+            onToggleQuizLink={handleToggleSemanticQuizLink}
+            onUpdateNote={handleUpdateSemanticNote}
           />
         </>
       )}

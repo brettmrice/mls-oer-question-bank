@@ -7,6 +7,9 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +27,9 @@ from pipeline.parse_md import QuestionRecord, parse_all_markdown
 DEFAULT_INPUT_DIR = Path(
     r"C:\Users\brett\OneDrive - Augusta University\_Teach\AYs\2026-27\CLSC_4903-7903\AI_REV\discussions\_D2L_Exit_Exam"
 )
+DEFAULT_PUBLISH_REPO = "https://github.com/brettmrice/mls-oer-data.git"
+DEFAULT_PUBLISH_BRANCH = "gh-pages"
+DEFAULT_CNAME = "data-educators.mlsascp.prof"
 EMBEDDING_MODEL_ID = "BAAI/bge-small-en-v1.5"
 CLIENT_EMBEDDING_MODEL_ID = "Xenova/bge-small-en-v1.5"
 EMBEDDING_DIM = 384
@@ -72,19 +78,101 @@ _STOPWORDS = {
 }
 
 _PREBUILT_TITLES: dict[str, tuple[str, str]] = {
-    "A0_EE-A0": ("Exit Exam 0 (Baseline Comprehensive)", "Comprehensive MLS baseline assessment pool across all 8 ASCP disciplines."),
+    "A0_EE-A0": ("Exit Exam 0 (Baseline Comprehensive)", "Comprehensive MLS baseline assessment pool across all 8 disciplines."),
     "A1_EE-A1": ("Exit Exam 1 (Comprehensive)", "Comprehensive MLS exit assessment pool calibrated across AN/AP/UN/RE Bloom's tiers."),
     "A2_RV-BB": ("Categorical Review: Blood Banking", "Focused Immunohematology / Blood Banking board review pool."),
     "A3_RV-CH-IM": ("Categorical Review: Chemistry & Immunology", "Focused Clinical Chemistry and Immunology review pool."),
     "A4_RV-HE": ("Categorical Review: Hematology", "Focused Hematology and Hemostasis review pool."),
     "A5_RV-MI": ("Categorical Review: Microbiology", "Focused Clinical Microbiology review pool."),
     "A6_RV-MB-UA-BF-LO": ("Categorical Review: MB, UA/BF & Lab Ops", "Focused Molecular Biology, Urinalysis/Body Fluids, and Lab Operations review pool."),
-    "A7_EE-A2": ("Exit Exam 2 (Comprehensive)", "Second comprehensive MLS exit assessment pool across all 8 ASCP disciplines."),
-    "A8_EE-A3": ("Exit Exam 3 (Comprehensive)", "Third comprehensive MLS exit assessment pool across all 8 ASCP disciplines."),
-    "A9_EE-A4": ("Exit Exam 4 (Comprehensive)", "Fourth comprehensive MLS exit assessment pool across all 8 ASCP disciplines."),
+    "A7_EE-A2": ("Exit Exam 2 (Comprehensive)", "Second comprehensive MLS exit assessment pool across all 8 disciplines."),
+    "A8_EE-A3": ("Exit Exam 3 (Comprehensive)", "Third comprehensive MLS exit assessment pool across all 8 disciplines."),
+    "A9_EE-A4": ("Exit Exam 4 (Comprehensive)", "Fourth comprehensive MLS exit assessment pool across all 8 disciplines."),
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\-]{2,}")
+_VOCAB_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def _tokenize_for_vocab(text: str) -> set[str]:
+    """Extract normalized alphanumeric/hyphenated search tokens (>= 2 chars, with at least one letter)."""
+    tokens: set[str] = set()
+    for tok in _VOCAB_TOKEN_RE.findall(text.lower()):
+        if 2 <= len(tok) <= 48 and any(c.isalpha() for c in tok):
+            tokens.add(tok)
+            if "-" in tok:
+                for sub in tok.split("-"):
+                    if 2 <= len(sub) <= 48 and any(c.isalpha() for c in sub):
+                        tokens.add(sub)
+    return tokens
+
+
+def build_search_vocabulary(
+    rows: list[tuple[str, str, str, str, str]],
+) -> list[list[Any]]:
+    """Build sorted [[word, doc_freq], ...] vocabulary from (question_text, objective, ascp_path, leaf_topic, options_json)."""
+    doc_freq: Counter[str] = Counter()
+    for question_text, objective, ascp_path, leaf_topic, options_json in rows:
+        opt_texts: list[str] = []
+        if options_json:
+            try:
+                opts = json.loads(options_json)
+                if isinstance(opts, list):
+                    for opt in opts:
+                        if isinstance(opt, dict) and opt.get("text"):
+                            opt_texts.append(str(opt["text"]))
+            except json.JSONDecodeError:
+                pass
+        blob = " ".join((question_text, objective, ascp_path, leaf_topic, *opt_texts))
+        doc_freq.update(_tokenize_for_vocab(blob))
+
+    return [[word, freq] for word, freq in sorted(doc_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def write_vocabulary_json(output_dir: Path, vocab_entries: list[list[Any]]) -> dict[str, Any]:
+    """Write compact vocabulary.json and return its manifest metadata entry."""
+    vocab_rel = "vocabulary.json"
+    vocab_path = output_dir / vocab_rel
+    vocab_path.write_text(json.dumps(vocab_entries, separators=(",", ":")), encoding="utf-8")
+    v_bytes, v_sha = sha256_file(vocab_path)
+    return {
+        "path": vocab_rel,
+        "bytes": v_bytes,
+        "sha256": v_sha,
+        "count": len(vocab_entries),
+    }
+
+
+def rebuild_vocabulary_from_shards(output_dir: Path) -> dict[str, Any]:
+    """Rebuild vocabulary.json from existing Parquet shards and update manifest.json."""
+    topics_dir = output_dir / "topics"
+    parquet_files = sorted(topics_dir.glob("*.parquet"))
+    if not parquet_files:
+        raise FileNotFoundError(f"No Parquet shards found in {topics_dir}")
+
+    rows: list[tuple[str, str, str, str, str]] = []
+    cols = ["question_text", "objective", "ascp_path", "leaf_topic", "options_json"]
+    for pq_path in parquet_files:
+        table = pq.read_table(pq_path, columns=cols)
+        q_texts = table.column("question_text").to_pylist()
+        objs = table.column("objective").to_pylist()
+        paths = table.column("ascp_path").to_pylist()
+        leaves = table.column("leaf_topic").to_pylist()
+        opts = table.column("options_json").to_pylist()
+        for q, o, p, l, opt in zip(q_texts, objs, paths, leaves, opts):
+            rows.append((q or "", o or "", p or "", l or "", opt or ""))
+
+    vocab_entries = build_search_vocabulary(rows)
+    vocab_meta = write_vocabulary_json(output_dir, vocab_entries)
+
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["vocabulary"] = vocab_meta
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    print(f"[ETL] Built vocabulary.json ({vocab_meta['count']} terms, {vocab_meta['bytes']} bytes) in {output_dir}")
+    return vocab_meta
 
 
 def sha256_file(path: Path) -> tuple[int, str]:
@@ -415,6 +503,12 @@ def run_etl(
         encoding="utf-8",
     )
 
+    vocab_rows = [
+        (r.question_text, r.objective, r.ascp_path, r.leaf_topic, r.options_json)
+        for r in records
+    ]
+    vocab_meta = write_vocabulary_json(output_dir, build_search_vocabulary(vocab_rows))
+
     manifest: dict[str, Any] = {
         "version": "1.0.0",
         "generatedAt": datetime.now(timezone.utc).isoformat(),
@@ -440,6 +534,7 @@ def run_etl(
             "sha256": pb_sha,
             "count": len(prebuilt_quizzes),
         },
+        "vocabulary": vocab_meta,
         "disciplines": build_ascp_tree(mappings),
         "shards": manifest_shards,
         "subsetTags": sorted(all_subset_tags),
@@ -452,6 +547,71 @@ def run_etl(
     return manifest
 
 
+def is_etl_stale(input_dir: Path, mappings_dir: Path, output_dir: Path) -> bool:
+    """Return True if output_dir/manifest.json is missing, empty, or older than any source/mapping file."""
+    manifest_path = output_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return True
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not manifest.get("shards") or int(manifest.get("totalQuestions", 0)) <= 0:
+            return True
+    except (OSError, ValueError, TypeError):
+        return True
+
+    manifest_mtime = manifest_path.stat().st_mtime
+    for mapping_file in mappings_dir.glob("*_guideline_mapping.md"):
+        if mapping_file.stat().st_mtime > manifest_mtime:
+            return True
+    if input_dir.exists():
+        for md_file in input_dir.rglob("*.md"):
+            if md_file.stat().st_mtime > manifest_mtime:
+                return True
+    return False
+
+
+def publish_to_gh_pages(
+    output_dir: Path,
+    repo_url: str = DEFAULT_PUBLISH_REPO,
+    branch: str = DEFAULT_PUBLISH_BRANCH,
+    cname: str = DEFAULT_CNAME,
+) -> None:
+    """Stage runtime data assets + CNAME in a temp directory and force-push an orphan commit."""
+    runtime_files = ("manifest.json", "prebuilt_quizzes.json", "vocabulary.json")
+    runtime_dirs = ("topics", "vectors")
+
+    manifest_path = output_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Cannot publish: {manifest_path} not found.")
+
+    with tempfile.TemporaryDirectory(prefix="mls-oer-gh-pages-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        for fname in runtime_files:
+            src = output_dir / fname
+            if src.is_file():
+                shutil.copy2(src, tmp_dir / fname)
+        for dname in runtime_dirs:
+            src_dir = output_dir / dname
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, tmp_dir / dname)
+
+        clean_cname = cname.strip()
+        if clean_cname:
+            (tmp_dir / "CNAME").write_text(clean_cname, encoding="utf-8")
+
+        git_cmds = [
+            ["git", "init", "-b", branch],
+            ["git", "add", "-A"],
+            ["git", "commit", "-m", "chore(data): publish MLS OER Parquet & vector shards [skip ci]"],
+            ["git", "remote", "add", "origin", repo_url],
+            ["git", "push", "-f", "origin", branch],
+        ]
+        for cmd in git_cmds:
+            subprocess.run(cmd, cwd=tmp_dir, check=True)
+
+    print(f"[Publish] Force-pushed orphan '{branch}' branch (CNAME={clean_cname or 'none'}) to {repo_url}")
+
+
 def main() -> None:
     """CLI entrypoint for building Parquet and vector shards."""
     parser = argparse.ArgumentParser(description="Build MLS OER Parquet and int8 vector shards.")
@@ -462,19 +622,44 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=256, help="Embedding batch size.")
     parser.add_argument("--similarity-threshold", type=float, default=0.90, help="Cosine threshold for similar_ids.")
     parser.add_argument("--max-rows-per-shard", type=int, default=50000, help="Max rows per Parquet/vector shard.")
+    parser.add_argument("--publish", action="store_true", help="Publish runtime assets + CNAME as an orphan gh-pages commit.")
+    parser.add_argument("--publish-repo", default=DEFAULT_PUBLISH_REPO, help="Target Git repository URL for --publish.")
+    parser.add_argument("--publish-branch", default=DEFAULT_PUBLISH_BRANCH, help="Target branch name for --publish.")
+    parser.add_argument("--cname", default=DEFAULT_CNAME, help="Custom domain for CNAME file (pass '' to omit).")
+    parser.add_argument("--force-etl", action="store_true", help="Force ETL rebuild even if output_dir is up-to-date.")
+    parser.add_argument("--vocab-only", action="store_true", help="Rebuild vocabulary.json from existing Parquet shards without re-embedding.")
     args = parser.parse_args()
+
+    if args.vocab_only:
+        rebuild_vocabulary_from_shards(args.output_dir)
+        return
+
+    if args.publish and args.topics:
+        parser.error("--publish cannot be used with --topics (would overwrite production manifest with a partial subset).")
 
     mappings_dir = args.mappings_dir or args.input_dir.parent
     topics_filter = set(args.topics) if args.topics else None
-    run_etl(
-        input_dir=args.input_dir,
-        mappings_dir=mappings_dir,
-        output_dir=args.output_dir,
-        topics_filter=topics_filter,
-        batch_size=args.batch_size,
-        similarity_threshold=args.similarity_threshold,
-        max_rows_per_shard=args.max_rows_per_shard,
-    )
+
+    if args.publish and not args.force_etl and not is_etl_stale(args.input_dir, mappings_dir, args.output_dir):
+        print(f"[ETL] Existing shards in {args.output_dir} are up-to-date; skipping rebuild.")
+    else:
+        run_etl(
+            input_dir=args.input_dir,
+            mappings_dir=mappings_dir,
+            output_dir=args.output_dir,
+            topics_filter=topics_filter,
+            batch_size=args.batch_size,
+            similarity_threshold=args.similarity_threshold,
+            max_rows_per_shard=args.max_rows_per_shard,
+        )
+
+    if args.publish:
+        publish_to_gh_pages(
+            output_dir=args.output_dir,
+            repo_url=args.publish_repo,
+            branch=args.publish_branch,
+            cname=args.cname,
+        )
 
 
 if __name__ == "__main__":

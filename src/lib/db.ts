@@ -1,5 +1,5 @@
 import Dexie, { type Table } from 'dexie';
-import type { QuestionRecord } from '@/types/question';
+import type { FilterState, QuestionRecord } from '@/types/question';
 
 export interface DownloadedShardRecord {
   shardId: string;
@@ -57,12 +57,26 @@ export interface RemixedQuestionRecord {
   question: QuestionRecord;
 }
 
+export interface SemanticSearchHistoryRecord {
+  id: string;
+  kind?: 'semantic' | 'keyword';
+  prompt: string;
+  resultCount: number;
+  filters: FilterState;
+  activeSemanticShards: string[];
+  timestamp: number;
+  locked?: boolean;
+  linkedQuizIds?: string[];
+  note?: string;
+}
+
 export class MlsOerDb extends Dexie {
   downloadedShards!: Table<DownloadedShardRecord, string>;
   quizzes!: Table<QuizWorkspaceRecord, string>;
   savedQuestions!: Table<SavedQuestionRecord, string>;
   appState!: Table<AppStateRecord, string>;
   remixedQuestions!: Table<RemixedQuestionRecord, string>;
+  semanticSearchHistory!: Table<SemanticSearchHistoryRecord, string>;
 
   constructor() {
     super('MlsOerQuestionBankDB');
@@ -78,6 +92,14 @@ export class MlsOerDb extends Dexie {
       savedQuestions: 'questionId, bookmarkedAt',
       appState: 'key',
       remixedQuestions: 'id, parentQuestionId, updatedAt',
+    });
+    this.version(3).stores({
+      downloadedShards: 'shardId, topicCode, vecSha256, cachedAt',
+      quizzes: 'id, name, updatedAt',
+      savedQuestions: 'questionId, bookmarkedAt',
+      appState: 'key',
+      remixedQuestions: 'id, parentQuestionId, updatedAt',
+      semanticSearchHistory: 'id, timestamp',
     });
   }
 }

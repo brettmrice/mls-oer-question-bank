@@ -151,7 +151,8 @@ describe('FilterSidebar Marks section', () => {
     );
 
     const goodCheckbox = screen.getByRole('checkbox', { name: /Good/i });
-    expect(goodCheckbox.closest('label')).toHaveTextContent('(2)');
+    expect(goodCheckbox.closest('label')).toHaveTextContent('2');
+    expect(goodCheckbox.closest('label')).not.toHaveTextContent('|');
     expect(screen.queryByRole('checkbox', { name: /Hidden/i })).not.toBeInTheDocument();
     await user.click(goodCheckbox);
     expect(onUpdateFilters).toHaveBeenCalledWith({ marks: ['good'], page: 1 });

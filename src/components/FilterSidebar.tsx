@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
-  ChevronRight,
   ChevronsLeft,
   Database,
   Lock,
@@ -11,7 +11,11 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import { Badge, Button, Card, Checkbox as TreeCheckbox, Input } from '@/components/ui/primitives';
+import { AutocompleteSearchInput } from '@/components/AutocompleteSearchInput';
+import { Badge, Button, Card, Checkbox as TreeCheckbox } from '@/components/ui/primitives';
+import type { SemanticSearchHistoryRecord } from '@/lib/db';
+import type { VocabularyIndex } from '@/lib/fuzzySearch';
+import { EMPTY_BANK_SELECTION, EMPTY_BLOOM_SELECTION } from '@/lib/queryBuilder';
 import { BLOOM_META, cn } from '@/lib/utils';
 import {
   DEFAULT_FILTERS,
@@ -28,11 +32,41 @@ export interface MarkCounts {
   notes: number;
 }
 
+export interface SemanticBankCounts {
+  byDiscipline: Map<string, number>;
+  byTopicCode: Map<string, number>;
+  byAscpPath: Map<string, number>;
+}
+
+export type SemanticSearchHistoryEntry = SemanticSearchHistoryRecord;
+
+export type SidebarMode = 'explore' | 'search';
+
+export interface SidebarPanelData {
+  ascpPathFacets: AscpPathFacet[];
+  availableBloomLevels?: string[] | null;
+  bloomCounts?: Record<string, number> | null;
+  difficultyCount?: number;
+  markCounts?: MarkCounts;
+  loadedCount?: number;
+  facetsLoading: boolean;
+}
+
 export interface FilterSidebarProps {
   manifest: ManifestData;
   filters: FilterState;
+  sidebarMode?: SidebarMode;
+  onChangeSidebarMode?: (mode: SidebarMode) => void;
+  exploreFilters?: FilterState;
+  searchFilters?: FilterState;
+  explorePanelData?: SidebarPanelData;
+  searchPanelData?: SidebarPanelData;
+  onUpdateExploreFilters?: (patch: Partial<FilterState>) => void;
+  onUpdateSearchFilters?: (patch: Partial<FilterState>) => void;
   ascpPathFacets: AscpPathFacet[];
   availableBloomLevels?: string[] | null;
+  bloomCounts?: Record<string, number> | null;
+  difficultyCount?: number;
   markCounts?: MarkCounts;
   loadedCount?: number;
   facetsLoading: boolean;
@@ -41,12 +75,19 @@ export interface FilterSidebarProps {
   unloadedSemanticShards?: string[];
   semanticPrompt: string;
   semanticLoading: boolean;
+  semanticBankCounts?: SemanticBankCounts | null;
+  semanticSearchHistory?: SemanticSearchHistoryEntry[];
+  activeSemanticHistoryId?: string | null;
+  searchVocabulary?: VocabularyIndex | null;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onResetFilters: () => void;
   onOpenSemanticModal: () => void;
   onIncludeUnloadedSemanticShards?: () => void;
   onSubmitSemanticPrompt: (prompt: string) => void;
   onClearSemanticPrompt: () => void;
+  onClearKeywordSearch?: () => void;
+  onRestoreSemanticHistory?: (entryId: string) => void;
+  onOpenSemanticLogModal?: () => void;
 }
 
 interface PathTreeNode {
@@ -121,7 +162,15 @@ function toggleArrayItem(list: string[], value: string): string[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
 }
 
-type SidebarSectionId = 'topics' | 'bloom' | 'difficulty' | 'questionType' | 'marks' | 'keyword';
+type SidebarSectionId =
+  | 'topics'
+  | 'bloom'
+  | 'difficulty'
+  | 'questionType'
+  | 'marks'
+  | 'keyword'
+  | 'semantic'
+  | 'searchLog';
 
 interface CollapsibleFilterCardProps {
   title: React.ReactNode;
@@ -145,34 +194,28 @@ function CollapsibleFilterCard({
   footer,
   children,
 }: CollapsibleFilterCardProps): React.ReactElement {
+  const isCollapsed = collapsed || disabled;
+
   return (
-    <Card className={cn('p-4', disabled && 'opacity-60')}>
+    <Card className={cn('p-4 transition-opacity duration-300 ease-in-out', disabled && 'opacity-60')}>
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
           disabled={disabled}
           onClick={disabled ? undefined : onToggle}
-          aria-expanded={disabled ? false : !collapsed}
+          aria-expanded={!isCollapsed}
           className={cn(
             'group flex min-w-0 flex-1 items-center gap-1.5 text-left',
             disabled ? 'cursor-not-allowed' : 'cursor-pointer',
           )}
         >
-          {collapsed ? (
-            <ChevronRight
-              className={cn(
-                'h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]',
-                !disabled && 'group-hover:text-[var(--text-primary)]',
-              )}
-            />
-          ) : (
-            <ChevronDown
-              className={cn(
-                'h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]',
-                !disabled && 'group-hover:text-[var(--text-primary)]',
-              )}
-            />
-          )}
+          <ChevronDown
+            className={cn(
+              'h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)] transition-transform duration-300 ease-in-out',
+              isCollapsed && '-rotate-90',
+              !disabled && 'group-hover:text-[var(--text-primary)]',
+            )}
+          />
           <h2
             className={cn(
               'truncate text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]',
@@ -184,7 +227,17 @@ function CollapsibleFilterCard({
         </button>
         {headerAction}
       </div>
-      {!collapsed && !disabled && <div className="mt-3">{children}</div>}
+      <div
+        aria-hidden={isCollapsed}
+        className={cn(
+          'grid transition-all duration-300 ease-in-out',
+          isCollapsed
+            ? 'mt-0 grid-rows-[0fr] opacity-0 pointer-events-none invisible'
+            : 'mt-3 grid-rows-[1fr] opacity-100 visible',
+        )}
+      >
+        <div className="min-h-0 overflow-hidden">{children}</div>
+      </div>
       {footer}
     </Card>
   );
@@ -307,11 +360,71 @@ export function TopicsFilterSummaryCard({
   );
 }
 
-export function FilterSidebar({
+interface SidebarPanelUiState {
+  expandedDiscs: Record<string, boolean>;
+  expandedTopics: Record<string, boolean>;
+  expandedPaths: Record<string, boolean>;
+  collapsedSections: Record<SidebarSectionId, boolean>;
+}
+
+const DEFAULT_PANEL_UI_STATE: SidebarPanelUiState = {
+  expandedDiscs: {},
+  expandedTopics: {},
+  expandedPaths: {},
+  collapsedSections: {
+    topics: false,
+    bloom: false,
+    difficulty: false,
+    questionType: false,
+    marks: false,
+    keyword: false,
+    semantic: false,
+    searchLog: false,
+  },
+};
+
+const SEARCH_AUTO_COLLAPSE_SECTIONS: SidebarSectionId[] = [
+  'topics',
+  'bloom',
+  'difficulty',
+  'questionType',
+  'marks',
+];
+
+function buildSearchCollapsedSections(
+  collapsed: boolean,
+  hasActiveKeyword = false,
+  hasActiveSemantic = false,
+): Record<SidebarSectionId, boolean> {
+  const keywordCollapsed = hasActiveSemantic && !hasActiveKeyword;
+  return {
+    ...DEFAULT_PANEL_UI_STATE.collapsedSections,
+    keyword: keywordCollapsed,
+    semantic: !keywordCollapsed,
+    topics: collapsed,
+    bloom: collapsed,
+    difficulty: collapsed,
+    questionType: collapsed,
+    marks: collapsed,
+  };
+}
+
+interface FilterSidebarPanelProps extends FilterSidebarProps {
+  mode: SidebarMode;
+  uiState: SidebarPanelUiState;
+  onUpdateUiState: (updater: (prev: SidebarPanelUiState) => SidebarPanelUiState) => void;
+}
+
+function FilterSidebarPanel({
+  mode,
+  uiState,
+  onUpdateUiState,
   manifest,
   filters,
   ascpPathFacets,
   availableBloomLevels,
+  bloomCounts,
+  difficultyCount = 0,
   markCounts,
   loadedCount = 0,
   facetsLoading,
@@ -320,30 +433,84 @@ export function FilterSidebar({
   unloadedSemanticShards = [],
   semanticPrompt,
   semanticLoading,
+  semanticBankCounts = null,
+  semanticSearchHistory = [],
+  activeSemanticHistoryId = null,
+  searchVocabulary = null,
   onUpdateFilters,
-  onResetFilters,
   onOpenSemanticModal,
   onIncludeUnloadedSemanticShards,
   onSubmitSemanticPrompt,
   onClearSemanticPrompt,
-}: FilterSidebarProps): React.ReactElement {
+  onClearKeywordSearch,
+  onRestoreSemanticHistory,
+  onOpenSemanticLogModal,
+}: FilterSidebarPanelProps): React.ReactElement {
   const [keywordDraft, setKeywordDraft] = useState(filters.keyword);
+  const lastDispatchedKeywordRef = useRef(filters.keyword);
   const [semanticDraft, setSemanticDraft] = useState(semanticPrompt);
-  const [expandedDiscs, setExpandedDiscs] = useState<Record<string, boolean>>({});
-  const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({});
-  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+  const { expandedDiscs, expandedTopics, expandedPaths, collapsedSections } = uiState;
+  const setExpandedDiscs = (
+    updater:
+      | Record<string, boolean>
+      | ((prev: Record<string, boolean>) => Record<string, boolean>),
+  ) => {
+    onUpdateUiState((prev) => ({
+      ...prev,
+      expandedDiscs:
+        typeof updater === 'function' ? updater(prev.expandedDiscs) : updater,
+    }));
+  };
+  const setExpandedTopics = (
+    updater:
+      | Record<string, boolean>
+      | ((prev: Record<string, boolean>) => Record<string, boolean>),
+  ) => {
+    onUpdateUiState((prev) => ({
+      ...prev,
+      expandedTopics:
+        typeof updater === 'function' ? updater(prev.expandedTopics) : updater,
+    }));
+  };
+  const setExpandedPaths = (
+    updater:
+      | Record<string, boolean>
+      | ((prev: Record<string, boolean>) => Record<string, boolean>),
+  ) => {
+    onUpdateUiState((prev) => ({
+      ...prev,
+      expandedPaths:
+        typeof updater === 'function' ? updater(prev.expandedPaths) : updater,
+    }));
+  };
   const [pendingExpandAllTopics, setPendingExpandAllTopics] = useState<Record<string, boolean>>({});
-  const [collapsedSections, setCollapsedSections] = useState<Record<SidebarSectionId, boolean>>({
-    topics: false,
-    bloom: false,
-    difficulty: false,
-    questionType: true,
-    marks: false,
-    keyword: false,
-  });
+  const hasActiveSearch =
+    filters.keyword.trim().length > 0 || semanticPrompt.trim().length > 0;
+  const filtersDisabled = mode === 'search' && !hasActiveSearch;
 
   const toggleSection = (id: SidebarSectionId) => {
-    setCollapsedSections((prev) => ({ ...prev, [id]: !prev[id] }));
+    if (filtersDisabled && SEARCH_AUTO_COLLAPSE_SECTIONS.includes(id)) return;
+    onUpdateUiState((prev) => {
+      if (id === 'keyword' || id === 'semantic') {
+        const nextCollapsed = !prev.collapsedSections[id];
+        const otherId: SidebarSectionId = id === 'keyword' ? 'semantic' : 'keyword';
+        return {
+          ...prev,
+          collapsedSections: {
+            ...prev.collapsedSections,
+            [id]: nextCollapsed,
+            [otherId]: !nextCollapsed,
+          },
+        };
+      }
+      return {
+        ...prev,
+        collapsedSections: {
+          ...prev.collapsedSections,
+          [id]: !prev.collapsedSections[id],
+        },
+      };
+    });
   };
 
   useEffect(() => {
@@ -355,13 +522,33 @@ export function FilterSidebar({
   }, [semanticPrompt]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (keywordDraft !== filters.keyword) {
-        onUpdateFilters({ keyword: keywordDraft, page: 1 });
+    if (filters.keyword !== lastDispatchedKeywordRef.current) {
+      lastDispatchedKeywordRef.current = filters.keyword;
+      setKeywordDraft(filters.keyword);
+    }
+  }, [filters.keyword]);
+
+  const applyKeywordFilter = (keyword: string) => {
+    lastDispatchedKeywordRef.current = keyword;
+    if (keyword.trim().length === 0) {
+      if (onClearKeywordSearch) {
+        onClearKeywordSearch();
+      } else {
+        onUpdateFilters(DEFAULT_FILTERS);
       }
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [keywordDraft, filters.keyword, onUpdateFilters]);
+      return;
+    }
+    onUpdateFilters({
+      keyword,
+      disciplines: [],
+      topicCodes: [],
+      ascpPaths: [],
+      subtopics: [],
+      leafTopics: [],
+      bloomLevels: [],
+      page: 1,
+    });
+  };
 
   const disciplineGroups = useMemo(() => {
     const map = new Map<
@@ -435,6 +622,63 @@ export function FilterSidebar({
     return result;
   }, [ascpPathFacets, disciplineGroups]);
 
+  const activeSemanticBankCounts = mode === 'search' ? semanticBankCounts : null;
+  const hasExplicitBankFilter =
+    filters.disciplines.length > 0 ||
+    filters.topicCodes.length > 0 ||
+    filters.ascpPaths.length > 0;
+
+  const isNodeFullySelectedForSearch = (
+    node: PathTreeNode,
+    parentChecked: boolean,
+  ): boolean => {
+    if (parentChecked || filters.ascpPaths.includes(node.fullPath)) return true;
+    if (!activeSemanticBankCounts) {
+      return isNodeFullySelected(node, parentChecked);
+    }
+    const matchingChildren = node.children.filter(
+      (c) => (activeSemanticBankCounts.byAscpPath.get(c.fullPath) ?? 0) > 0,
+    );
+    return (
+      matchingChildren.length > 0 &&
+      matchingChildren.every((child) => isNodeFullySelectedForSearch(child, false))
+    );
+  };
+
+  const finalizeBankSelection = (
+    nextDisciplines: string[],
+    nextTopicCodes: string[],
+    nextAscpPaths: string[],
+  ) => {
+    const cleanDiscs = nextDisciplines.filter((d) => d !== EMPTY_BANK_SELECTION);
+    const cleanTopics = nextTopicCodes.filter((t) => t !== EMPTY_BANK_SELECTION);
+    const cleanPaths = nextAscpPaths.filter((p) => p !== EMPTY_BANK_SELECTION);
+    if (
+      activeSemanticBankCounts &&
+      cleanDiscs.length === 0 &&
+      cleanTopics.length === 0 &&
+      cleanPaths.length === 0
+    ) {
+      onUpdateFilters({
+        disciplines: [],
+        topicCodes: [EMPTY_BANK_SELECTION],
+        ascpPaths: [],
+        subtopics: [],
+        leafTopics: [],
+        page: 1,
+      });
+      return;
+    }
+    onUpdateFilters({
+      disciplines: cleanDiscs,
+      topicCodes: cleanTopics,
+      ascpPaths: cleanPaths,
+      subtopics: [],
+      leafTopics: [],
+      page: 1,
+    });
+  };
+
   const handleToggleDiscipline = (
     disc: (typeof disciplineGroups)[number],
     isCurrentlyChecked: boolean,
@@ -442,25 +686,31 @@ export function FilterSidebar({
     const discTopicCodes = new Set(disc.shards.map((s) => s.topicCode));
     const isDiscPath = (p: string) => p === disc.name || p.startsWith(`${disc.name} > `);
 
+    if (activeSemanticBankCounts && !hasExplicitBankFilter) {
+      const nextDisciplines = disciplineGroups
+        .filter(
+          (d) =>
+            d.code !== disc.code &&
+            (activeSemanticBankCounts.byDiscipline.get(d.code) ?? 0) > 0,
+        )
+        .map((d) => d.code);
+      finalizeBankSelection(nextDisciplines, [], []);
+      return;
+    }
+
     if (isCurrentlyChecked) {
-      onUpdateFilters({
-        disciplines: filters.disciplines.filter((c) => c !== disc.code),
-        topicCodes: filters.topicCodes.filter((t) => !discTopicCodes.has(t)),
-        ascpPaths: filters.ascpPaths.filter((p) => !isDiscPath(p)),
-        subtopics: [],
-        leafTopics: [],
-        page: 1,
-      });
+      finalizeBankSelection(
+        filters.disciplines.filter((c) => c !== disc.code),
+        filters.topicCodes.filter((t) => !discTopicCodes.has(t)),
+        filters.ascpPaths.filter((p) => !isDiscPath(p)),
+      );
     } else {
       onEnsureTopicFacets(disc.shards.map((s) => s.topicCode));
-      onUpdateFilters({
-        disciplines: Array.from(new Set([...filters.disciplines, disc.code])),
-        topicCodes: filters.topicCodes.filter((t) => !discTopicCodes.has(t)),
-        ascpPaths: filters.ascpPaths.filter((p) => !isDiscPath(p)),
-        subtopics: [],
-        leafTopics: [],
-        page: 1,
-      });
+      finalizeBankSelection(
+        Array.from(new Set([...filters.disciplines, disc.code])),
+        filters.topicCodes.filter((t) => !discTopicCodes.has(t)),
+        filters.ascpPaths.filter((p) => !isDiscPath(p)),
+      );
     }
   };
 
@@ -473,35 +723,54 @@ export function FilterSidebar({
     const shardPrefix = `${shard.disciplineName} > ${shard.topicName}`;
     const isShardPath = (p: string) => p === shardPrefix || p.startsWith(`${shardPrefix} > `);
 
+    if (activeSemanticBankCounts && !hasExplicitBankFilter) {
+      const nextDisciplines = disciplineGroups
+        .filter(
+          (d) =>
+            d.code !== disc.code &&
+            (activeSemanticBankCounts.byDiscipline.get(d.code) ?? 0) > 0,
+        )
+        .map((d) => d.code);
+      const nextTopicCodes = disc.shards
+        .filter(
+          (s) =>
+            s.topicCode !== shard.topicCode &&
+            (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) > 0,
+        )
+        .map((s) => s.topicCode);
+      finalizeBankSelection(nextDisciplines, nextTopicCodes, []);
+      return;
+    }
+
     if (isCurrentlyChecked) {
       let nextDisciplines = filters.disciplines;
       let nextTopicCodes = filters.topicCodes;
       if (discChecked) {
         nextDisciplines = filters.disciplines.filter((c) => c !== disc.code);
         const siblingTopics = disc.shards
-          .filter((s) => s.topicCode !== shard.topicCode)
+          .filter(
+            (s) =>
+              s.topicCode !== shard.topicCode &&
+              (!activeSemanticBankCounts ||
+                (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) > 0),
+          )
           .map((s) => s.topicCode);
         nextTopicCodes = Array.from(new Set([...filters.topicCodes, ...siblingTopics]));
       } else {
         nextTopicCodes = filters.topicCodes.filter((t) => t !== shard.topicCode);
       }
-      onUpdateFilters({
-        disciplines: nextDisciplines,
-        topicCodes: nextTopicCodes,
-        ascpPaths: filters.ascpPaths.filter((p) => !isShardPath(p)),
-        subtopics: [],
-        leafTopics: [],
-        page: 1,
-      });
+      finalizeBankSelection(
+        nextDisciplines,
+        nextTopicCodes,
+        filters.ascpPaths.filter((p) => !isShardPath(p)),
+      );
     } else {
       onEnsureTopicFacets([shard.topicCode]);
-      onUpdateFilters({
-        topicCodes: Array.from(new Set([...filters.topicCodes, shard.topicCode])),
-        ascpPaths: filters.ascpPaths.filter((p) => !isShardPath(p)),
-        subtopics: [],
-        leafTopics: [],
-        page: 1,
-      });
+      finalizeBankSelection(
+        filters.disciplines,
+        Array.from(new Set([...filters.topicCodes, shard.topicCode])),
+        filters.ascpPaths.filter((p) => !isShardPath(p)),
+      );
     }
   };
 
@@ -512,15 +781,68 @@ export function FilterSidebar({
     rootNodes: PathTreeNode[],
     isEffectivelyChecked: boolean,
   ) => {
+    if (activeSemanticBankCounts && !hasExplicitBankFilter) {
+      const nextDisciplines = disciplineGroups
+        .filter(
+          (d) =>
+            d.code !== disc.code &&
+            (activeSemanticBankCounts.byDiscipline.get(d.code) ?? 0) > 0,
+        )
+        .map((d) => d.code);
+      const nextTopicCodes =
+        disc.shards.length > 1
+          ? disc.shards
+              .filter(
+                (s) =>
+                  s.topicCode !== shard.topicCode &&
+                  (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) > 0,
+              )
+              .map((s) => s.topicCode)
+          : [];
+      let nextAscpPaths = rootNodes
+        .filter((n) => (activeSemanticBankCounts.byAscpPath.get(n.fullPath) ?? 0) > 0)
+        .map((n) => n.fullPath);
+
+      let currentNodes = rootNodes;
+      while (currentNodes.length > 0) {
+        const branch = currentNodes.find(
+          (n) =>
+            n.fullPath === targetNode.fullPath ||
+            targetNode.fullPath.startsWith(`${n.fullPath} > `),
+        );
+        if (!branch) break;
+        if (branch.fullPath === targetNode.fullPath) {
+          nextAscpPaths = nextAscpPaths.filter(
+            (p) =>
+              p !== targetNode.fullPath && !p.startsWith(`${targetNode.fullPath} > `),
+          );
+          break;
+        }
+        if (nextAscpPaths.includes(branch.fullPath)) {
+          nextAscpPaths = nextAscpPaths.filter((p) => p !== branch.fullPath);
+          nextAscpPaths.push(
+            ...branch.children
+              .filter((c) => (activeSemanticBankCounts.byAscpPath.get(c.fullPath) ?? 0) > 0)
+              .map((c) => c.fullPath),
+          );
+        }
+        currentNodes = branch.children;
+      }
+
+      finalizeBankSelection(nextDisciplines, nextTopicCodes, Array.from(new Set(nextAscpPaths)));
+      return;
+    }
+
     if (!isEffectivelyChecked) {
       const nextPaths = filters.ascpPaths.filter(
         (p) => !p.startsWith(`${targetNode.fullPath} > `),
       );
       nextPaths.push(targetNode.fullPath);
-      onUpdateFilters({
-        ascpPaths: Array.from(new Set(nextPaths)),
-        page: 1,
-      });
+      finalizeBankSelection(
+        filters.disciplines,
+        filters.topicCodes,
+        Array.from(new Set(nextPaths)),
+      );
       return;
     }
 
@@ -534,18 +856,33 @@ export function FilterSidebar({
       nextDisciplines = nextDisciplines.filter((c) => c !== disc.code);
       if (disc.shards.length > 1) {
         const siblingTopics = disc.shards
-          .filter((s) => s.topicCode !== shard.topicCode)
+          .filter(
+            (s) =>
+              s.topicCode !== shard.topicCode &&
+              (!activeSemanticBankCounts ||
+                (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) > 0),
+          )
           .map((s) => s.topicCode);
         nextTopicCodes = Array.from(new Set([...nextTopicCodes, ...siblingTopics]));
       }
-      nextAscpPaths = Array.from(
-        new Set([...nextAscpPaths, ...rootNodes.map((n) => n.fullPath)]),
-      );
+      const matchingRoots = rootNodes
+        .filter(
+          (n) =>
+            !activeSemanticBankCounts ||
+            (activeSemanticBankCounts.byAscpPath.get(n.fullPath) ?? 0) > 0,
+        )
+        .map((n) => n.fullPath);
+      nextAscpPaths = Array.from(new Set([...nextAscpPaths, ...matchingRoots]));
     } else if (topicChecked) {
       nextTopicCodes = nextTopicCodes.filter((t) => t !== shard.topicCode);
-      nextAscpPaths = Array.from(
-        new Set([...nextAscpPaths, ...rootNodes.map((n) => n.fullPath)]),
-      );
+      const matchingRoots = rootNodes
+        .filter(
+          (n) =>
+            !activeSemanticBankCounts ||
+            (activeSemanticBankCounts.byAscpPath.get(n.fullPath) ?? 0) > 0,
+        )
+        .map((n) => n.fullPath);
+      nextAscpPaths = Array.from(new Set([...nextAscpPaths, ...matchingRoots]));
     }
 
     let currentNodes = rootNodes;
@@ -565,17 +902,24 @@ export function FilterSidebar({
       }
       if (nextAscpPaths.includes(branch.fullPath)) {
         nextAscpPaths = nextAscpPaths.filter((p) => p !== branch.fullPath);
-        nextAscpPaths.push(...branch.children.map((c) => c.fullPath));
+        nextAscpPaths.push(
+          ...branch.children
+            .filter(
+              (c) =>
+                !activeSemanticBankCounts ||
+                (activeSemanticBankCounts.byAscpPath.get(c.fullPath) ?? 0) > 0,
+            )
+            .map((c) => c.fullPath),
+        );
       }
       currentNodes = branch.children;
     }
 
-    onUpdateFilters({
-      disciplines: nextDisciplines,
-      topicCodes: nextTopicCodes,
-      ascpPaths: Array.from(new Set(nextAscpPaths)),
-      page: 1,
-    });
+    finalizeBankSelection(
+      nextDisciplines,
+      nextTopicCodes,
+      Array.from(new Set(nextAscpPaths)),
+    );
   };
 
   const isNodeFullySelected = (node: PathTreeNode, parentChecked: boolean): boolean => {
@@ -711,11 +1055,22 @@ export function FilterSidebar({
       <div className={cn('space-y-1', depth > 0 && 'pl-4 border-l border-[var(--border-color)] ml-1.5')}>
         {nodes.map((node) => {
           const hasChildren = node.children.length > 0;
-          const isChecked = isNodeFullySelected(node, parentChecked);
-          const hasCheckedDescendant = filters.ascpPaths.some((p) =>
-            p.startsWith(`${node.fullPath} > `),
+          const semNodeCount = activeSemanticBankCounts?.byAscpPath.get(node.fullPath) ?? 0;
+          const filterNodeChecked = activeSemanticBankCounts
+            ? (!hasExplicitBankFilter ? semNodeCount > 0 : isNodeFullySelectedForSearch(node, parentChecked))
+            : isNodeFullySelected(node, parentChecked);
+          const hasCheckedDescendant = filters.ascpPaths.some(
+            (p) =>
+              p.startsWith(`${node.fullPath} > `) &&
+              (!activeSemanticBankCounts ||
+                (activeSemanticBankCounts.byAscpPath.get(p) ?? 0) > 0),
           );
-          const isPartial = !isChecked && hasCheckedDescendant;
+          const isChecked = activeSemanticBankCounts
+            ? semNodeCount > 0 && filterNodeChecked
+            : filterNodeChecked;
+          const isPartial = activeSemanticBankCounts
+            ? semNodeCount > 0 && !isChecked && hasCheckedDescendant
+            : !isChecked && hasCheckedDescendant;
           const isExpanded = expandedPaths[node.fullPath] ?? false;
           const toggleNodeExpand = () =>
             setExpandedPaths((prev) => ({
@@ -732,7 +1087,7 @@ export function FilterSidebar({
                       checked={isChecked}
                       partial={isPartial}
                       onChange={() =>
-                        handleTogglePathNode(node, disc, shard, rootNodes, isChecked)
+                        handleTogglePathNode(node, disc, shard, rootNodes, filterNodeChecked)
                       }
                       ariaLabel={`Select ${node.label}`}
                     />
@@ -752,8 +1107,9 @@ export function FilterSidebar({
                   <label className="flex min-w-0 flex-1 items-center gap-2 cursor-pointer">
                     <TreeCheckbox
                       checked={isChecked}
+                      partial={isPartial}
                       onChange={() =>
-                        handleTogglePathNode(node, disc, shard, rootNodes, isChecked)
+                        handleTogglePathNode(node, disc, shard, rootNodes, filterNodeChecked)
                       }
                     />
                     <span className={cn('truncate', depth === 0 ? 'font-medium text-[var(--text-primary)]' : 'text-[11px] text-[var(--text-secondary)]')}>
@@ -763,7 +1119,7 @@ export function FilterSidebar({
                 )}
                 <div className="flex items-center gap-1 shrink-0">
                   <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-                    {node.count.toLocaleString()}
+                    {(activeSemanticBankCounts ? semNodeCount : node.count).toLocaleString()}
                   </span>
                   {hasChildren ? (
                     <button
@@ -786,7 +1142,7 @@ export function FilterSidebar({
               </div>
               {hasChildren &&
                 isExpanded &&
-                renderPathNodes(node.children, disc, shard, rootNodes, isChecked, depth + 1)}
+                renderPathNodes(node.children, disc, shard, rootNodes, filterNodeChecked, depth + 1)}
             </div>
           );
         })}
@@ -794,32 +1150,250 @@ export function FilterSidebar({
     );
   };
 
+  const clearKeywordSearch = () => {
+    setKeywordDraft('');
+    applyKeywordFilter(DEFAULT_FILTERS.keyword);
+  };
+
+  const keywordSearchCard = (
+    <CollapsibleFilterCard
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          Keyword Search
+        </span>
+      }
+      collapsed={collapsedSections.keyword}
+      onToggle={() => toggleSection('keyword')}
+    >
+      <form
+        className="space-y-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const trimmed = keywordDraft.trim();
+          if (trimmed) {
+            applyKeywordFilter(keywordDraft);
+          }
+        }}
+      >
+        <AutocompleteSearchInput
+          id="keyword-search"
+          ariaLabel="Keyword Search"
+          value={keywordDraft}
+          onChange={setKeywordDraft}
+          vocabulary={searchVocabulary}
+          placeholder="Search stem, objective, option, ID..."
+          leftIcon={
+            <Search className="pointer-events-none absolute left-2.5 top-2.5 z-10 h-4 w-4 text-slate-400" />
+          }
+          className="pl-8 bg-[var(--bg-primary)] border-[var(--border-color)] text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)]"
+        />
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            disabled={!keywordDraft.trim()}
+            className="flex-1 h-7 text-xs"
+          >
+            Search/Enter
+          </Button>
+          {(filters.keyword || keywordDraft) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={clearKeywordSearch}
+              className="h-7 px-2 text-xs"
+            >
+              Clear
+            </Button>
+          )}
+        </div>
+      </form>
+    </CollapsibleFilterCard>
+  );
+
+  const semanticSearchCard = (
+    <CollapsibleFilterCard
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          <Sparkles
+            className={cn(
+              'h-3.5 w-3.5 shrink-0',
+              activeSemanticShards.length > 0
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-indigo-600 dark:text-indigo-400',
+            )}
+          />
+          Semantic Search
+        </span>
+      }
+      collapsed={collapsedSections.semantic}
+      onToggle={() => toggleSection('semantic')}
+      headerAction={
+        activeSemanticShards.length > 0 ? (
+          <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800 text-[10px] shrink-0">
+            {activeSemanticShards.length} Pack{activeSemanticShards.length === 1 ? '' : 's'}
+          </Badge>
+        ) : (
+          <Lock className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+        )
+      }
+    >
+      <div
+        className={cn(
+          'rounded-lg border p-3',
+          activeSemanticShards.length > 0
+            ? 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-800/70 dark:bg-emerald-950/30'
+            : 'border-indigo-200/80 bg-indigo-50/70 dark:border-indigo-800/70 dark:bg-indigo-950/30',
+        )}
+      >
+        {activeSemanticShards.length === 0 ? (
+          <>
+            <p className="text-[11px] leading-relaxed text-indigo-900/80 dark:text-indigo-200/80">
+              Requires explicit consent to download the AI embedding model (~33 MB) and
+              chosen topic pack(s).
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onOpenSemanticModal}
+              className="mt-2 w-full border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/50"
+            >
+              Select Topic Packs &amp; Unlock
+            </Button>
+          </>
+        ) : (
+          <form
+            className="space-y-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (semanticDraft.trim()) {
+                onSubmitSemanticPrompt(semanticDraft.trim());
+              }
+            }}
+          >
+            {unloadedSemanticShards.length > 0 && (
+              <div className="rounded border border-amber-200 bg-amber-50/80 px-2 py-1.5 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 flex items-center justify-between gap-2">
+                <span>
+                  {unloadedSemanticShards.length} selected topic{unloadedSemanticShards.length === 1 ? '' : 's'} not downloaded yet.
+                </span>
+                {onIncludeUnloadedSemanticShards && (
+                  <button
+                    type="button"
+                    onClick={onIncludeUnloadedSemanticShards}
+                    className="shrink-0 font-semibold underline hover:no-underline cursor-pointer"
+                  >
+                    Download
+                  </button>
+                )}
+              </div>
+            )}
+            <AutocompleteSearchInput
+              ariaLabel="Semantic prompt query"
+              value={semanticDraft}
+              onChange={setSemanticDraft}
+              vocabulary={searchVocabulary}
+              placeholder="Ask a clinical concept or rule..."
+              className="h-8 text-xs bg-[var(--bg-primary)] border-[var(--border-color)] text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)]"
+            />
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={!semanticDraft.trim() || semanticLoading}
+                className="flex-1 h-7 text-xs"
+              >
+                {semanticLoading ? 'Searching...' : 'Search/Enter'}
+              </Button>
+              {semanticPrompt && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setSemanticDraft('');
+                    onClearSemanticPrompt();
+                  }}
+                  className="h-7 px-2 text-xs"
+                >
+                  Clear
+                </Button>
+              )}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onOpenSemanticModal}
+              className="w-full h-7 text-[11px] text-emerald-800 hover:bg-emerald-100/60"
+            >
+              Manage / Add Topic Packs
+            </Button>
+          </form>
+        )}
+      </div>
+    </CollapsibleFilterCard>
+  );
+
   return (
-    <aside className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4">
+      {mode === 'search' && (
+        <>
+          {keywordSearchCard}
+          {semanticSearchCard}
+        </>
+      )}
       <CollapsibleFilterCard
         title="Question Bank"
         collapsed={collapsedSections.topics}
         onToggle={() => toggleSection('topics')}
+        disabled={filtersDisabled}
       >
         <div className="space-y-2">
           {disciplineGroups.map((disc) => {
             const isSingleShardDisc = disc.shards.length === 1;
             const discChecked = filters.disciplines.includes(disc.code);
-            const hasSelectedTopics = disc.shards.some((s) =>
-              filters.topicCodes.includes(s.topicCode),
+            const hasSelectedTopics = disc.shards.some(
+              (s) =>
+                filters.topicCodes.includes(s.topicCode) &&
+                (!activeSemanticBankCounts ||
+                  (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) > 0),
             );
             const hasSelectedPaths = filters.ascpPaths.some(
-              (p) => p === disc.name || p.startsWith(`${disc.name} > `),
+              (p) =>
+                (p === disc.name || p.startsWith(`${disc.name} > `)) &&
+                (!activeSemanticBankCounts ||
+                  (activeSemanticBankCounts.byAscpPath.get(p) ?? 0) > 0),
             );
             const allShardsSelected =
               disc.shards.length > 0 &&
               disc.shards.every((s) => {
+                if (
+                  activeSemanticBankCounts &&
+                  (activeSemanticBankCounts.byTopicCode.get(s.topicCode) ?? 0) === 0
+                ) {
+                  return true;
+                }
                 if (filters.topicCodes.includes(s.topicCode)) return true;
                 const sNodes = treeByTopicCode.get(s.topicCode) ?? [];
-                return sNodes.length > 0 && sNodes.every((n) => isNodeFullySelected(n, false));
+                return (
+                  sNodes.length > 0 &&
+                  sNodes.every((n) => isNodeFullySelectedForSearch(n, false))
+                );
               });
-            const isDiscChecked = discChecked || allShardsSelected;
-            const isDiscPartial = !isDiscChecked && (hasSelectedTopics || hasSelectedPaths);
+            const semDiscCount = activeSemanticBankCounts?.byDiscipline.get(disc.code) ?? 0;
+            const filterDiscChecked = activeSemanticBankCounts
+              ? !hasExplicitBankFilter
+                ? semDiscCount > 0
+                : semDiscCount > 0 && (discChecked || allShardsSelected)
+              : discChecked || allShardsSelected;
+            const isDiscChecked = filterDiscChecked;
+            const isDiscPartial = activeSemanticBankCounts
+              ? semDiscCount > 0 && !isDiscChecked && (hasSelectedTopics || hasSelectedPaths)
+              : !isDiscChecked && (hasSelectedTopics || hasSelectedPaths);
             const isExpanded = expandedDiscs[disc.code] ?? false;
             const toggleDiscExpand = () => {
               const nextExpanded = !isExpanded;
@@ -840,7 +1414,7 @@ export function FilterSidebar({
                       checked={isDiscChecked}
                       partial={isDiscPartial}
                       sizeClass="h-4 w-4"
-                      onChange={() => handleToggleDiscipline(disc, isDiscChecked)}
+                      onChange={() => handleToggleDiscipline(disc, filterDiscChecked)}
                       ariaLabel={`Select ${disc.name.replace(/^Clinical\s+/, '')}`}
                     />
                     <button
@@ -858,9 +1432,12 @@ export function FilterSidebar({
                         'text-[10px] px-1.5 py-0 tabular-nums transition-colors',
                         isDiscChecked &&
                           'border-[#e5d3ba] bg-[#EFE1CE] text-[#363945] dark:border-[var(--cream-border)] dark:bg-[#363945] dark:text-[#EFE1CE]',
+                        !isDiscChecked &&
+                          isDiscPartial &&
+                          'border-[#e5d3ba] bg-transparent text-[var(--text-primary)] dark:border-[var(--cream-border)] dark:bg-transparent',
                       )}
                     >
-                      {disc.count.toLocaleString()}
+                      {(activeSemanticBankCounts ? semDiscCount : disc.count).toLocaleString()}
                     </Badge>
                     <button
                       type="button"
@@ -897,15 +1474,29 @@ export function FilterSidebar({
                       disc.shards.map((shard) => {
                         const directTopicChecked =
                           discChecked || filters.topicCodes.includes(shard.topicCode);
-                        const hasPathInTopic = filters.ascpPaths.some((p) =>
-                          p.startsWith(`${shard.disciplineName} > ${shard.topicName}`),
+                        const hasPathInTopic = filters.ascpPaths.some(
+                          (p) =>
+                            p.startsWith(`${shard.disciplineName} > ${shard.topicName}`) &&
+                            (!activeSemanticBankCounts ||
+                              (activeSemanticBankCounts.byAscpPath.get(p) ?? 0) > 0),
                         );
                         const topicNodes = treeByTopicCode.get(shard.topicCode) ?? [];
                         const allTopicNodesSelected =
                           topicNodes.length > 0 &&
-                          topicNodes.every((n) => isNodeFullySelected(n, directTopicChecked));
-                        const topicChecked = directTopicChecked || allTopicNodesSelected;
-                        const isTopicPartial = !topicChecked && hasPathInTopic;
+                          topicNodes.every((n) =>
+                            isNodeFullySelectedForSearch(n, directTopicChecked),
+                          );
+                        const semTopicCount =
+                          activeSemanticBankCounts?.byTopicCode.get(shard.topicCode) ?? 0;
+                        const filterTopicChecked = activeSemanticBankCounts
+                          ? !hasExplicitBankFilter
+                            ? semTopicCount > 0
+                            : semTopicCount > 0 && (directTopicChecked || allTopicNodesSelected)
+                          : directTopicChecked || allTopicNodesSelected;
+                        const topicChecked = filterTopicChecked;
+                        const isTopicPartial = activeSemanticBankCounts
+                          ? semTopicCount > 0 && !topicChecked && hasPathInTopic
+                          : !topicChecked && hasPathInTopic;
                         const topicExpanded = expandedTopics[shard.topicCode] ?? false;
                         const toggleTopicExpand = () => {
                           const nextExpanded = !topicExpanded;
@@ -925,7 +1516,7 @@ export function FilterSidebar({
                                 <TreeCheckbox
                                   checked={topicChecked}
                                   partial={isTopicPartial}
-                                  onChange={() => handleToggleShard(disc, shard, topicChecked)}
+                                  onChange={() => handleToggleShard(disc, shard, filterTopicChecked)}
                                   ariaLabel={`Select ${shard.topicName}`}
                                 />
                                 <button
@@ -939,7 +1530,7 @@ export function FilterSidebar({
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-                                  {shard.questionCount.toLocaleString()}
+                                  {(activeSemanticBankCounts ? semTopicCount : shard.questionCount).toLocaleString()}
                                 </span>
                                 <button
                                   type="button"
@@ -963,7 +1554,7 @@ export function FilterSidebar({
                                     {facetsLoading ? 'Loading subtopics...' : 'No subtopics loaded.'}
                                   </p>
                                 ) : (
-                                  renderPathNodes(topicNodes, disc, shard, topicNodes, topicChecked)
+                                  renderPathNodes(topicNodes, disc, shard, topicNodes, filterTopicChecked)
                                 )}
                               </div>
                             )}
@@ -983,13 +1574,18 @@ export function FilterSidebar({
         title="Bloom's Taxonomy Level"
         collapsed={collapsedSections.bloom}
         onToggle={() => toggleSection('bloom')}
+        disabled={filtersDisabled}
         headerAction={
           <Button
             variant="ghost"
             size="sm"
+            disabled={filtersDisabled}
             onClick={() =>
               onUpdateFilters({
-                bloomLevels: DEFAULT_FILTERS.bloomLevels,
+                bloomLevels:
+                  availableBloomLevels != null
+                    ? [...availableBloomLevels]
+                    : DEFAULT_FILTERS.bloomLevels,
                 page: 1,
               })
             }
@@ -1001,36 +1597,72 @@ export function FilterSidebar({
         }
       >
         <div className="grid grid-cols-2 gap-1.5">
-          {(['RE', 'UN', 'AP', 'AN'] as const).map((code) => {
-            const meta = BLOOM_META[code];
-            const isAvailable =
-              availableBloomLevels == null || availableBloomLevels.includes(code);
-            const active = filters.bloomLevels.includes(code) && isAvailable;
-            return (
-              <label
-                key={code}
-                className={cn(
-                  'flex items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition',
-                  isAvailable
-                    ? 'hover:bg-[var(--cream-surface-soft)] cursor-pointer'
-                    : 'opacity-50 cursor-not-allowed',
-                )}
-              >
-                <TreeCheckbox
-                  checked={active}
-                  disabled={!isAvailable}
-                  onChange={() => {
-                    if (!isAvailable) return;
-                    onUpdateFilters({
-                      bloomLevels: toggleArrayItem(filters.bloomLevels, code),
-                      page: 1,
-                    });
-                  }}
-                />
-                <span className="min-w-0 flex-1 text-center">{meta.label}</span>
-              </label>
-            );
-          })}
+          {(() => {
+            const useShortBloomLabels =
+              bloomCounts != null &&
+              Object.values(bloomCounts).some((count) => count > 0);
+            return (['RE', 'UN', 'AP', 'AN'] as const).map((code) => {
+              const meta = BLOOM_META[code];
+              const isAvailable =
+                availableBloomLevels == null || availableBloomLevels.includes(code);
+              const active = filters.bloomLevels.includes(code) && isAvailable;
+              const count = bloomCounts?.[code] ?? 0;
+              return (
+                <label
+                  key={code}
+                  title={meta.label}
+                  className={cn(
+                    'flex items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition',
+                    isAvailable
+                      ? 'hover:bg-[var(--cream-surface-soft)] cursor-pointer'
+                      : 'opacity-50 cursor-not-allowed',
+                  )}
+                >
+                  <TreeCheckbox
+                    checked={active}
+                    disabled={!isAvailable}
+                    onChange={() => {
+                      if (!isAvailable) return;
+                      const currentClean = filters.bloomLevels.filter(
+                        (c) => c !== EMPTY_BLOOM_SELECTION,
+                      );
+                      const toggled = toggleArrayItem(currentClean, code);
+                      const nextBloom =
+                        toggled.length === 0 &&
+                        availableBloomLevels != null &&
+                        availableBloomLevels.length > 0
+                          ? [EMPTY_BLOOM_SELECTION]
+                          : toggled;
+                      onUpdateFilters({
+                        bloomLevels: nextBloom,
+                        page: 1,
+                      });
+                    }}
+                  />
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1',
+                      useShortBloomLabels ? 'truncate' : 'text-center',
+                    )}
+                  >
+                    {useShortBloomLabels ? code : meta.label}
+                  </span>
+                  {count > 0 && (
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        'rounded-full text-[10px] px-1.5 py-0 tabular-nums shrink-0 transition-colors',
+                        active &&
+                          'border-[#e5d3ba] bg-[#EFE1CE] text-[#363945] dark:border-[var(--cream-border)] dark:bg-[#363945] dark:text-[#EFE1CE]',
+                      )}
+                    >
+                      {count.toLocaleString()}
+                    </Badge>
+                  )}
+                </label>
+              );
+            });
+          })()}
         </div>
       </CollapsibleFilterCard>
 
@@ -1038,10 +1670,12 @@ export function FilterSidebar({
         title="Difficulty"
         collapsed={collapsedSections.difficulty}
         onToggle={() => toggleSection('difficulty')}
+        disabled={filtersDisabled}
         headerAction={
           <Button
             variant="ghost"
             size="sm"
+            disabled={filtersDisabled}
             onClick={() =>
               onUpdateFilters({
                 difficultyMin: DEFAULT_FILTERS.difficultyMin,
@@ -1122,53 +1756,69 @@ export function FilterSidebar({
                     <ChevronDown className="h-3.5 w-3.5" />
                   </span>
                 </div>
+                {difficultyCount > 0 && (
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'rounded-full text-[10px] px-1.5 py-0 tabular-nums shrink-0 transition-colors',
+                      hasLoadedQuestions &&
+                        'border-[#e5d3ba] bg-[#EFE1CE] text-[#363945] dark:border-[var(--cream-border)] dark:bg-[#363945] dark:text-[#EFE1CE]',
+                    )}
+                  >
+                    {difficultyCount.toLocaleString()}
+                  </Badge>
+                )}
               </>
             );
           })()}
         </div>
       </CollapsibleFilterCard>
 
-      <CollapsibleFilterCard
-        title="Question Type"
-        collapsed={collapsedSections.questionType}
-        onToggle={() => toggleSection('questionType')}
-        disabled
-      >
-        <div className="flex flex-wrap gap-1.5">
-          {availableQuestionTypes.map((qt) => {
-            const active = filters.questionTypes.includes(qt);
-            return (
-              <button
-                key={qt}
-                type="button"
-                onClick={() =>
-                  onUpdateFilters({
-                    questionTypes: toggleArrayItem(filters.questionTypes, qt),
-                    page: 1,
-                  })
-                }
-                className={cn(
-                  'rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer',
-                  active
-                    ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
-                    : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--cream-surface-soft)]',
-                )}
-              >
-                {qt}
-              </button>
-            );
-          })}
-        </div>
-      </CollapsibleFilterCard>
+      {availableQuestionTypes.length > 1 && (
+        <CollapsibleFilterCard
+          title="Question Type"
+          collapsed={collapsedSections.questionType}
+          onToggle={() => toggleSection('questionType')}
+          disabled={filtersDisabled}
+        >
+          <div className="flex flex-wrap gap-1.5">
+            {availableQuestionTypes.map((qt) => {
+              const active = filters.questionTypes.includes(qt);
+              return (
+                <button
+                  key={qt}
+                  type="button"
+                  onClick={() =>
+                    onUpdateFilters({
+                      questionTypes: toggleArrayItem(filters.questionTypes, qt),
+                      page: 1,
+                    })
+                  }
+                  className={cn(
+                    'rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer',
+                    active
+                      ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                      : 'border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--cream-surface-soft)]',
+                  )}
+                >
+                  {qt}
+                </button>
+              );
+            })}
+          </div>
+        </CollapsibleFilterCard>
+      )}
 
       <CollapsibleFilterCard
         title="Marks"
         collapsed={collapsedSections.marks}
         onToggle={() => toggleSection('marks')}
+        disabled={filtersDisabled}
         headerAction={
           <Button
             variant="ghost"
             size="sm"
+            disabled={filtersDisabled}
             onClick={() =>
               onUpdateFilters({
                 marks: DEFAULT_FILTERS.marks,
@@ -1206,158 +1856,385 @@ export function FilterSidebar({
                     onUpdateFilters({ marks: nextMarks, page: 1 });
                   }}
                 />
-                <span className="min-w-0 flex-1 text-center">
+                <span className="min-w-0 flex-1 truncate">
                   {chip.label}
-                  {chip.count !== undefined && chip.count > 0 && (
-                    <span className="ml-1 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
-                      ({chip.count})
-                    </span>
-                  )}
                 </span>
+                {chip.count !== undefined && chip.count > 0 && (
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'rounded-full text-[10px] px-1.5 py-0 tabular-nums shrink-0 transition-colors',
+                      active &&
+                        'border-[#e5d3ba] bg-[#EFE1CE] text-[#363945] dark:border-[var(--cream-border)] dark:bg-[#363945] dark:text-[#EFE1CE]',
+                    )}
+                  >
+                    {chip.count.toLocaleString()}
+                  </Badge>
+                )}
               </label>
             );
           })}
         </div>
       </CollapsibleFilterCard>
 
-      <CollapsibleFilterCard
-        title="Keyword Search"
-        collapsed={collapsedSections.keyword}
-        onToggle={() => toggleSection('keyword')}
-        headerAction={
-          <Button variant="ghost" size="sm" onClick={onResetFilters} className="h-6 px-2 text-xs shrink-0">
-            <RotateCcw className="h-3 w-3" />
-            Reset
-          </Button>
-        }
-      >
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
-          <Input
-            id="keyword-search"
-            aria-label="Keyword Search"
-            value={keywordDraft}
-            onChange={(e) => setKeywordDraft(e.target.value)}
-            placeholder="Search stem, objective, option, ID..."
-            className="pl-8 bg-[var(--bg-primary)] border-[var(--border-color)] text-[var(--text-primary)] transition hover:bg-[var(--cream-surface-soft)]"
-          />
-        </div>
-
-        <div
-          className={cn(
-            'mt-3 rounded-lg border p-3',
-            activeSemanticShards.length > 0
-              ? 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-800/70 dark:bg-emerald-950/30'
-              : 'border-indigo-200/80 bg-indigo-50/70 dark:border-indigo-800/70 dark:bg-indigo-950/30',
-          )}
+      {mode === 'search' && semanticSearchHistory.length > 0 && (
+        <CollapsibleFilterCard
+          title="Search Log"
+          collapsed={collapsedSections.searchLog}
+          onToggle={() => toggleSection('searchLog')}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-              <Sparkles
-                className={cn(
-                  'h-3.5 w-3.5',
-                  activeSemanticShards.length > 0
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-indigo-600 dark:text-indigo-400',
-                )}
-              />
-              Semantic Prompt Search
-            </span>
-            {activeSemanticShards.length > 0 ? (
-              <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800 text-[10px]">
-                {activeSemanticShards.length} Pack{activeSemanticShards.length === 1 ? '' : 's'}
-              </Badge>
-            ) : (
-              <Lock className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+          <div className="space-y-1">
+            {semanticSearchHistory.slice(0, 10).map((entry) => {
+              const isKeywordEntry = entry.kind === 'keyword';
+              const isActiveEntry =
+                activeSemanticHistoryId === entry.id &&
+                (isKeywordEntry
+                  ? filters.keyword.trim().length > 0
+                  : semanticPrompt.trim().length > 0);
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  title={entry.note ? `${entry.prompt} — ${entry.note}` : entry.prompt}
+                  onClick={() => onRestoreSemanticHistory?.(entry.id)}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-left transition-colors cursor-pointer',
+                    isActiveEntry
+                      ? 'border-[var(--cream-border)] bg-[var(--cream-surface)] text-[var(--cream-text)]'
+                      : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--cream-surface-soft)]',
+                  )}
+                >
+                  <span className="min-w-0 flex-1 flex items-center gap-1">
+                    {entry.locked && (
+                      <Lock className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                    )}
+                    {isKeywordEntry ? (
+                      <Search className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
+                    ) : (
+                      <Sparkles className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                      {entry.prompt}
+                    </span>
+                  </span>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'shrink-0 text-[10px] px-1.5 py-0 tabular-nums',
+                      isActiveEntry &&
+                        'border-[#e5d3ba] bg-[#EFE1CE] text-[#363945] dark:border-[var(--cream-border)] dark:bg-[#363945] dark:text-[#EFE1CE]',
+                    )}
+                  >
+                    {entry.resultCount.toLocaleString()}
+                  </Badge>
+                </button>
+              );
+            })}
+            {semanticSearchHistory.length > 10 && onOpenSemanticLogModal && (
+              <button
+                type="button"
+                onClick={onOpenSemanticLogModal}
+                className="w-full flex items-center justify-between gap-2 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--cream-surface-soft)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <span>View More</span>
+                <Badge
+                  variant="outline"
+                  className="shrink-0 text-[10px] px-1.5 py-0 tabular-nums"
+                >
+                  {semanticSearchHistory.length.toLocaleString()}
+                </Badge>
+              </button>
             )}
           </div>
+        </CollapsibleFilterCard>
+      )}
+    </div>
+  );
+}
 
-          {activeSemanticShards.length === 0 ? (
-            <>
-              <p className="mt-1 text-[11px] leading-relaxed text-indigo-900/80 dark:text-indigo-200/80">
-                Requires explicit consent to download the AI embedding model (~33 MB) and
-                chosen topic pack(s).
-              </p>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={onOpenSemanticModal}
-                className="mt-2 w-full border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-950/50"
-              >
-                Select Topic Packs &amp; Unlock
-              </Button>
-            </>
-          ) : (
-            <form
-              className="mt-2 space-y-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (semanticDraft.trim()) {
-                  onSubmitSemanticPrompt(semanticDraft.trim());
-                }
-              }}
-            >
-              {unloadedSemanticShards.length > 0 && (
-                <div className="rounded border border-amber-200 bg-amber-50/80 px-2 py-1.5 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200 flex items-center justify-between gap-2">
-                  <span>
-                    {unloadedSemanticShards.length} selected topic{unloadedSemanticShards.length === 1 ? '' : 's'} not downloaded yet.
-                  </span>
-                  {onIncludeUnloadedSemanticShards && (
-                    <button
-                      type="button"
-                      onClick={onIncludeUnloadedSemanticShards}
-                      className="shrink-0 font-semibold underline hover:no-underline cursor-pointer"
-                    >
-                      Download
-                    </button>
-                  )}
-                </div>
+/**
+ * Sidebar with a non-collapsible Explore/Search mode switcher and a horizontal
+ * carousel transitioning between independent Explore and Search filter panels.
+ */
+export function FilterSidebar(props: FilterSidebarProps): React.ReactElement {
+  const {
+    filters,
+    sidebarMode,
+    onChangeSidebarMode,
+    exploreFilters,
+    searchFilters,
+    onUpdateFilters,
+    onUpdateExploreFilters,
+    onUpdateSearchFilters,
+  } = props;
+
+  const resolvedExploreFilters = exploreFilters ?? filters;
+  const resolvedSearchFilters = searchFilters ?? filters;
+  const resolvedUpdateExploreFilters = onUpdateExploreFilters ?? onUpdateFilters;
+  const resolvedUpdateSearchFilters = onUpdateSearchFilters ?? onUpdateFilters;
+  const hasActiveKeyword = resolvedSearchFilters.keyword.trim().length > 0;
+  const hasActiveSemantic = props.semanticPrompt.trim().length > 0;
+  const hasActiveSearch = hasActiveKeyword || hasActiveSemantic;
+  const prevSearchActiveRef = useRef(hasActiveSearch);
+  const prevKeywordActiveRef = useRef(hasActiveKeyword);
+  const prevSemanticActiveRef = useRef(hasActiveSemantic);
+
+  const [internalMode, setInternalMode] = useState<SidebarMode>('explore');
+  const activeMode = sidebarMode ?? internalMode;
+  const [transitionState, setTransitionState] = useState<{
+    from: SidebarMode;
+    to: SidebarMode;
+    slid: boolean;
+  } | null>(null);
+  const transitionTimerRef = useRef<number | null>(null);
+  const raf1Ref = useRef<number | null>(null);
+  const raf2Ref = useRef<number | null>(null);
+  const [uiStateByMode, setUiStateByMode] = useState<{
+    explore: SidebarPanelUiState;
+    search: SidebarPanelUiState;
+  }>(() => ({
+    explore: DEFAULT_PANEL_UI_STATE,
+    search: {
+      ...DEFAULT_PANEL_UI_STATE,
+      collapsedSections: buildSearchCollapsedSections(
+        !hasActiveSearch,
+        hasActiveKeyword,
+        hasActiveSemantic,
+      ),
+    },
+  }));
+
+  useEffect(() => {
+    if (prevSearchActiveRef.current === hasActiveSearch) return;
+    prevSearchActiveRef.current = hasActiveSearch;
+    const nextCollapsed = !hasActiveSearch;
+    setUiStateByMode((prev) => {
+      const nextSections = { ...prev.search.collapsedSections };
+      for (const id of SEARCH_AUTO_COLLAPSE_SECTIONS) {
+        nextSections[id] = nextCollapsed;
+      }
+      if (!hasActiveSearch) {
+        nextSections.searchLog = false;
+      }
+      return {
+        ...prev,
+        search: {
+          ...prev.search,
+          collapsedSections: nextSections,
+        },
+      };
+    });
+  }, [hasActiveSearch]);
+
+  useEffect(() => {
+    const prevKw = prevKeywordActiveRef.current;
+    const prevSem = prevSemanticActiveRef.current;
+    if (prevKw === hasActiveKeyword && prevSem === hasActiveSemantic) return;
+    prevKeywordActiveRef.current = hasActiveKeyword;
+    prevSemanticActiveRef.current = hasActiveSemantic;
+
+    setUiStateByMode((prev) => {
+      const nextSections = { ...prev.search.collapsedSections };
+      if (hasActiveSemantic && !hasActiveKeyword) {
+        nextSections.semantic = false;
+        nextSections.keyword = true;
+      } else if (hasActiveKeyword && !hasActiveSemantic) {
+        nextSections.keyword = false;
+        nextSections.semantic = true;
+      } else if (hasActiveKeyword && hasActiveSemantic) {
+        if (!prevSem && hasActiveSemantic) {
+          nextSections.semantic = false;
+          nextSections.keyword = true;
+        } else if (!prevKw && hasActiveKeyword) {
+          nextSections.keyword = false;
+          nextSections.semantic = true;
+        }
+      } else if (prevSem && !prevKw) {
+        nextSections.semantic = false;
+        nextSections.keyword = true;
+      } else {
+        nextSections.keyword = false;
+        nextSections.semantic = true;
+      }
+      return {
+        ...prev,
+        search: {
+          ...prev.search,
+          collapsedSections: nextSections,
+        },
+      };
+    });
+  }, [hasActiveKeyword, hasActiveSemantic]);
+
+  const clearTransitionTimers = () => {
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
+    }
+    if (raf1Ref.current !== null) {
+      window.cancelAnimationFrame(raf1Ref.current);
+      raf1Ref.current = null;
+    }
+    if (raf2Ref.current !== null) {
+      window.cancelAnimationFrame(raf2Ref.current);
+      raf2Ref.current = null;
+    }
+  };
+
+  useEffect(() => clearTransitionTimers, []);
+
+  const handleModeChange = (nextMode: SidebarMode) => {
+    if (nextMode === activeMode) return;
+    clearTransitionTimers();
+
+    setTransitionState({ from: activeMode, to: nextMode, slid: false });
+    // Double-rAF ensures the browser paints the initial transform before enabling the CSS transition.
+    raf1Ref.current = window.requestAnimationFrame(() => {
+      raf1Ref.current = null;
+      raf2Ref.current = window.requestAnimationFrame(() => {
+        raf2Ref.current = null;
+        setTransitionState((prev) => (prev ? { ...prev, slid: true } : null));
+      });
+    });
+    transitionTimerRef.current = window.setTimeout(() => {
+      setTransitionState(null);
+      transitionTimerRef.current = null;
+    }, 340);
+
+    if (onChangeSidebarMode) {
+      onChangeSidebarMode(nextMode);
+    } else {
+      setInternalMode(nextMode);
+    }
+  };
+
+  const isTransitioning = transitionState !== null;
+  const showExplorePanel = activeMode === 'explore' || isTransitioning;
+  const showSearchPanel = activeMode === 'search' || isTransitioning;
+  const trackMode = transitionState
+    ? transitionState.slid
+      ? transitionState.to
+      : transitionState.from
+    : activeMode;
+
+  const fallbackPanelData: SidebarPanelData = {
+    ascpPathFacets: props.ascpPathFacets,
+    availableBloomLevels: props.availableBloomLevels,
+    bloomCounts: props.bloomCounts,
+    difficultyCount: props.difficultyCount,
+    markCounts: props.markCounts,
+    loadedCount: props.loadedCount,
+    facetsLoading: props.facetsLoading,
+  };
+  const explorePanelData = props.explorePanelData ?? fallbackPanelData;
+  const searchPanelData = props.searchPanelData ?? fallbackPanelData;
+
+  return (
+    <aside className="flex flex-col gap-4">
+      <Card className="p-3">
+        <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="Sidebar mode">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            role="tab"
+            aria-selected={activeMode === 'explore'}
+            onClick={() => handleModeChange('explore')}
+            className={cn(
+              'w-full',
+              activeMode === 'explore' &&
+                'bg-[var(--cream-surface)] text-[var(--cream-text)] border-[var(--cream-border)] hover:bg-[var(--cream-surface-hover)] font-semibold',
+            )}
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            Explore
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            role="tab"
+            aria-selected={activeMode === 'search'}
+            onClick={() => handleModeChange('search')}
+            className={cn(
+              'w-full',
+              activeMode === 'search' &&
+                'bg-[var(--cream-surface)] text-[var(--cream-text)] border-[var(--cream-border)] hover:bg-[var(--cream-surface-hover)] font-semibold',
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+            Search
+          </Button>
+        </div>
+      </Card>
+
+      <div className={cn(isTransitioning && '-mx-1 px-1 overflow-x-hidden')}>
+        <div
+          onTransitionEnd={(e) => {
+            if (e.target === e.currentTarget && e.propertyName === 'transform' && transitionState?.slid) {
+              clearTransitionTimers();
+              setTransitionState(null);
+            }
+          }}
+          className={cn(
+            'flex items-start',
+            transitionState?.slid
+              ? 'transition-transform duration-300 ease-in-out'
+              : 'transition-none',
+            isTransitioning ? 'w-[200%]' : 'w-full',
+            isTransitioning && trackMode === 'search' ? '-translate-x-1/2' : 'translate-x-0',
+          )}
+        >
+          {showExplorePanel && (
+            <div
+              aria-hidden={activeMode !== 'explore'}
+              className={cn(
+                isTransitioning ? 'w-1/2 shrink-0' : 'w-full',
+                activeMode !== 'explore' && 'pointer-events-none',
               )}
-              <Input
-                aria-label="Semantic prompt query"
-                value={semanticDraft}
-                onChange={(e) => setSemanticDraft(e.target.value)}
-                placeholder="Ask a clinical concept or rule..."
-                className="h-8 text-xs"
+            >
+              <FilterSidebarPanel
+                {...props}
+                {...explorePanelData}
+                mode="explore"
+                uiState={uiStateByMode.explore}
+                onUpdateUiState={(updater) =>
+                  setUiStateByMode((prev) => ({
+                    ...prev,
+                    explore: updater(prev.explore),
+                  }))
+                }
+                filters={resolvedExploreFilters}
+                onUpdateFilters={resolvedUpdateExploreFilters}
               />
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="sm"
-                  disabled={!semanticDraft.trim() || semanticLoading}
-                  className="flex-1 h-7 text-xs"
-                >
-                  {semanticLoading ? 'Searching...' : 'Semantic Search'}
-                </Button>
-                {semanticPrompt && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setSemanticDraft('');
-                      onClearSemanticPrompt();
-                    }}
-                    className="h-7 px-2 text-xs"
-                  >
-                    Clear
-                  </Button>
-                )}
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={onOpenSemanticModal}
-                className="w-full h-7 text-[11px] text-emerald-800 hover:bg-emerald-100/60"
-              >
-                Manage / Add Topic Packs
-              </Button>
-            </form>
+            </div>
+          )}
+          {showSearchPanel && (
+            <div
+              aria-hidden={activeMode !== 'search'}
+              className={cn(
+                isTransitioning ? 'w-1/2 shrink-0' : 'w-full',
+                activeMode !== 'search' && 'pointer-events-none',
+              )}
+            >
+              <FilterSidebarPanel
+                {...props}
+                {...searchPanelData}
+                mode="search"
+                uiState={uiStateByMode.search}
+                onUpdateUiState={(updater) =>
+                  setUiStateByMode((prev) => ({
+                    ...prev,
+                    search: updater(prev.search),
+                  }))
+                }
+                filters={resolvedSearchFilters}
+                onUpdateFilters={resolvedUpdateSearchFilters}
+              />
+            </div>
           )}
         </div>
-      </CollapsibleFilterCard>
+      </div>
     </aside>
   );
 }

@@ -8,8 +8,11 @@ import { getRemixedQuestionsByIds } from '@/lib/remixStore';
 import { loadOrFetchParquetShard } from '@/lib/shardCache';
 import {
   buildAscpPathFacetQuery,
+  buildBankCountFacetQuery,
+  buildBloomCountFacetQuery,
   buildBloomFacetQuery,
   buildFacetQuery,
+  buildMatchingIdsQuery,
   buildOrderByClause,
   buildQuestionsByIdsQuery,
   buildSemanticCandidateQueries,
@@ -162,6 +165,7 @@ function setCachedVariantGroupIndex(cacheKey: string, entry: CachedVariantGroupI
 export async function queryQuestions(
   manifest: ManifestData,
   filters: FilterState,
+  remixCountByParent?: Record<string, number>,
 ): Promise<{
   total: number;
   rawTotal: number;
@@ -210,15 +214,21 @@ export async function queryQuestions(
         return safeParseJsonArray<string>(raw);
       },
     );
+    const groupCounts = groupedEntries.map((entry) => entry.count);
     cachedIndex = {
       representativeIds: groupedEntries.map((entry) => String(entry.item.id ?? '')),
-      groupCounts: groupedEntries.map((entry) => entry.count),
-      rawTotal: indexRows.length,
+      groupCounts,
+      rawTotal: groupCounts.reduce((sum, c) => sum + c, 0),
     };
     setCachedVariantGroupIndex(cacheKey, cachedIndex);
   }
 
-  const { representativeIds, groupCounts, rawTotal } = cachedIndex;
+  const { representativeIds, groupCounts, rawTotal: baseRawTotal } = cachedIndex;
+  const getEffectiveCount = (index: number): number =>
+    (groupCounts[index] ?? 1) + (remixCountByParent?.[representativeIds[index]] ?? 0);
+  const rawTotal = remixCountByParent
+    ? representativeIds.reduce((sum, _id, index) => sum + getEffectiveCount(index), 0)
+    : baseRawTotal;
   const total = representativeIds.length;
   if (total === 0) {
     return {
@@ -249,9 +259,9 @@ export async function queryQuestions(
 
   let pageStartPosition = 1;
   for (let i = 0; i < offset; i += 1) {
-    pageStartPosition += groupCounts[i] ?? 1;
+    pageStartPosition += getEffectiveCount(i);
   }
-  const pageCounts = groupCounts.slice(offset, offset + pageIds.length);
+  const pageCounts = pageIds.map((_id, idx) => getEffectiveCount(offset + idx));
   const questionRanges = buildQuestionRanges(pageIds, pageCounts, pageStartPosition);
 
   const rowsSql = buildQuestionsByIdsQuery(parquetPaths, pageIds);
@@ -335,6 +345,7 @@ const BLOOM_LEVEL_ORDER = ['RE', 'UN', 'AP', 'AN'] as const;
 export async function queryAvailableBloomLevels(
   shards: ShardManifest[],
   filters: FilterState,
+  options: { includeKeyword?: boolean } = {},
 ): Promise<string[]> {
   if (shards.length === 0) {
     return [];
@@ -345,12 +356,110 @@ export async function queryAvailableBloomLevels(
   const sql = buildBloomFacetQuery(
     shards.map((s) => s.parquet.path),
     filters,
+    options,
   );
   const table = await conn.query(sql);
   const present = new Set(
     table.toArray().map((r) => String((r.toJSON() as Record<string, unknown>).bloom_level ?? '').trim()),
   );
   return BLOOM_LEVEL_ORDER.filter((code) => present.has(code));
+}
+
+export async function queryBloomCounts(
+  shards: ShardManifest[],
+  filters: FilterState,
+): Promise<Record<string, number>> {
+  if (shards.length === 0) {
+    return {};
+  }
+  const { db, conn } = await getDuckDB();
+  await ensureShardsRegistered(db, shards);
+
+  const sql = buildBloomCountFacetQuery(
+    shards.map((s) => s.parquet.path),
+    filters,
+  );
+  const table = await conn.query(sql);
+  const counts: Record<string, number> = {};
+  for (const row of table.toArray()) {
+    const obj = row.toJSON() as Record<string, unknown>;
+    const code = String(obj.bloom_level ?? '').trim();
+    if (code) {
+      counts[code] = Number(obj.cnt ?? 0);
+    }
+  }
+  return counts;
+}
+
+export async function queryKeywordBankCounts(
+  shards: ShardManifest[],
+  filters: FilterState,
+): Promise<{
+  byDiscipline: Map<string, number>;
+  byTopicCode: Map<string, number>;
+  byAscpPath: Map<string, number>;
+}> {
+  const byDiscipline = new Map<string, number>();
+  const byTopicCode = new Map<string, number>();
+  const byAscpPath = new Map<string, number>();
+  if (shards.length === 0) {
+    return { byDiscipline, byTopicCode, byAscpPath };
+  }
+  const { db, conn } = await getDuckDB();
+  await ensureShardsRegistered(db, shards);
+
+  const sql = buildBankCountFacetQuery(
+    shards.map((s) => s.parquet.path),
+    filters,
+  );
+  const table = await conn.query(sql);
+  for (const r of table.toArray()) {
+    const obj = r.toJSON() as Record<string, unknown>;
+    const discCode = String(obj.discipline_code ?? '').trim();
+    const topicCode = String(obj.topic_code ?? '').trim();
+    const ascpPath = String(obj.ascp_path ?? '').trim();
+    const cnt = Number(obj.cnt ?? 0);
+    if (cnt <= 0) continue;
+    if (discCode) {
+      byDiscipline.set(discCode, (byDiscipline.get(discCode) ?? 0) + cnt);
+    }
+    if (topicCode) {
+      byTopicCode.set(topicCode, (byTopicCode.get(topicCode) ?? 0) + cnt);
+    }
+    if (ascpPath) {
+      const segs = ascpPath
+        .split(' > ')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (let i = 1; i <= segs.length; i++) {
+        const prefix = segs.slice(0, i).join(' > ');
+        byAscpPath.set(prefix, (byAscpPath.get(prefix) ?? 0) + cnt);
+      }
+    }
+  }
+  return { byDiscipline, byTopicCode, byAscpPath };
+}
+
+export async function queryMatchingQuestionIds(
+  shards: ShardManifest[],
+  filters: FilterState,
+  candidateIds: string[],
+): Promise<Set<string>> {
+  if (shards.length === 0 || candidateIds.length === 0) {
+    return new Set();
+  }
+  const { db, conn } = await getDuckDB();
+  await ensureShardsRegistered(db, shards);
+
+  const sql = buildMatchingIdsQuery(
+    shards.map((s) => s.parquet.path),
+    filters,
+    candidateIds,
+  );
+  const table = await conn.query(sql);
+  return new Set(
+    table.toArray().map((r) => String((r.toJSON() as Record<string, unknown>).id ?? '')),
+  );
 }
 
 export async function fetchQuestionsByIds(

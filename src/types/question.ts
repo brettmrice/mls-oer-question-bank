@@ -55,6 +55,9 @@ export interface ManifestData {
   prebuiltCatalog: AssetMeta & {
     count: number;
   };
+  vocabulary?: AssetMeta & {
+    count: number;
+  };
   disciplines: Record<string, DisciplineManifest>;
   shards: ShardManifest[];
   subsetTags: string[];
